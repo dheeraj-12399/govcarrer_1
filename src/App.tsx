@@ -83,8 +83,15 @@ const CATEGORY_VIEW_META: Record<
 };
 
 function GovCareerShell() {
-  const { user, profile, updateProfile } = useAuth();
-  const [view, setView] = useState<AppView>('home');
+  const { user, profile, authReady, isAdmin, updateProfile } = useAuth();
+  const [view, setView] = useState<AppView>(() => {
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname === '/admin') return 'admin';
+      if (window.location.pathname === '/login') return 'auth';
+      if (window.location.pathname === '/dashboard') return 'dashboard';
+    }
+    return 'home';
+  });
   const [searchFilters, setSearchFilters] = useState<{
     keyword?: string;
     category?: string;
@@ -194,13 +201,48 @@ function GovCareerShell() {
 
   const savedIds = new Set(savedJobs.map((s) => s.recId));
 
+  useEffect(() => {
+    const onPopState = () => {
+      if (window.location.pathname === '/admin') {
+        setView('admin');
+      } else if (window.location.pathname === '/login') {
+        setView('auth');
+      } else if (window.location.pathname === '/dashboard') {
+        setView('dashboard');
+      } else {
+        setView((prev) => (prev === 'admin' || prev === 'auth' ? 'home' : prev));
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const navigate = (next: AppView) => {
     setView(next);
+    if (typeof window !== 'undefined') {
+      const targetPath =
+        next === 'admin' ? '/admin' : next === 'auth' ? '/login' : next === 'dashboard' ? '/dashboard' : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
+    }
     if (next !== 'explore') {
       setSearchFilters({});
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  // Enforce clean redirect to login when signed out from protected views
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user && (view === 'dashboard' || view === 'saved' || view === 'tracker' || view === 'profile')) {
+      setSavedJobs([]);
+      setView('auth');
+      if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+        window.history.replaceState({}, '', '/login');
+      }
+    }
+  }, [authReady, user, view]);
 
   const handleSearch = (filters: {
     keyword: string;
@@ -342,8 +384,10 @@ function GovCareerShell() {
       return <CareerToolsPage />;
     }
 
+
+
     if (view === 'auth') {
-      return <AuthPage onSuccess={() => navigate('dashboard')} />;
+      return <AuthPage onSuccess={() => navigate(isAdmin ? 'admin' : 'dashboard')} />;
     }
 
     if (view === 'dashboard' || view === 'saved' || view === 'tracker' || view === 'profile') {
@@ -360,7 +404,7 @@ function GovCareerShell() {
     }
 
     if (view === 'admin') {
-      return <AdminConsolePage onDataChanged={loadPublicData} />;
+      return <AdminConsolePage onDataChanged={loadPublicData} onNavigate={navigate} />;
     }
 
     if (view === 'privacy') {

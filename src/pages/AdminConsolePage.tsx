@@ -1,25 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  ArrowLeft,
   Calendar,
   CalendarPlus,
   CheckCircle2,
-  Clock,
-  Database,
   ExternalLink,
   FilePlus2,
   Globe,
   History,
+  KeyRound,
   Link2,
   Loader2,
+  LogOut,
+  Menu,
+  MessageSquareWarning,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
+import { collection, limit, onSnapshot, query } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
+import { db } from '../lib/firebase';
+import { ROLE_LABELS } from '../lib/adminConfig';
 import {
   INDIAN_STATES_AND_UTS,
   QUALIFICATIONS,
@@ -33,7 +40,6 @@ import {
   fetchAllRecruitmentsAdmin,
   fetchAuditLogs,
   fetchSources,
-  fetchUsersAdmin,
   initializeCanonicalDirectory,
   mirrorUpstreamToFirestore,
   updateSourceHealth,
@@ -41,32 +47,96 @@ import {
   upsertRecruitment,
 } from '../services/firestoreService';
 import { computeLifecycleState, type ExpiryTransition } from '../lib/lifecycle';
+import { AdminOverviewSection } from '../components/admin/AdminOverviewSection';
+import { AdminUsersSection, type AdminUserStatsSummary } from '../components/admin/AdminUsersSection';
+import { AdminSecuritySection } from '../components/admin/AdminSecuritySection';
+import { AdminRolesSection } from '../components/admin/AdminRolesSection';
+import { AdminAuditSection } from '../components/admin/AdminAuditSection';
+import { AdminIssuesSection } from '../components/admin/AdminIssuesSection';
 import type {
+  AdminDashboardMetrics,
+  AdminUserDetail,
+  AdminUserRecord,
+  AppView,
   AuditLog,
   ExamEvent,
   ExamEventType,
   OfficialSource,
   Recruitment,
+  ReportedIssue,
+  SecurityEvent,
   UpstreamSyncStatus,
-  UserProfile,
+  UserRole,
   VerificationStatus,
 } from '../types/govcareer';
 
 interface AdminConsolePageProps {
   onDataChanged: () => Promise<void>;
+  onNavigate?: (view: AppView) => void;
 }
 
-type AdminTab = 'overview' | 'sync' | 'recruitments' | 'ai_extract' | 'exams' | 'sources' | 'users' | 'audit';
+type AdminTab =
+  | 'overview'
+  | 'users'
+  | 'security'
+  | 'issues'
+  | 'roles'
+  | 'audit'
+  | 'sync'
+  | 'recruitments'
+  | 'ai_extract'
+  | 'exams'
+  | 'sources';
 
-export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChanged }) => {
-  const { user, isAdmin, isSuperAdmin } = useAuth();
+export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
+  onDataChanged,
+  onNavigate,
+}) => {
+  const {
+    user,
+    authReady,
+    isAdmin,
+    isSuperAdmin,
+    adminRole,
+    adminPermissions,
+    signOut,
+    signingOut,
+    signOutError,
+  } = useAuth();
   const [tab, setTab] = useState<AdminTab>('overview');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  // Admin API data states
+  const [metrics, setMetrics] = useState<AdminDashboardMetrics | null>(null);
+  const [metricsLoading, setMetricsLoading] = useState(false);
+
+  const [dirUsers, setDirUsers] = useState<AdminUserRecord[]>([]);
+  const [dirTotal, setDirTotal] = useState(0);
+  const [dirPage, setDirPage] = useState(1);
+  const [dirTotalPages, setDirTotalPages] = useState(1);
+  const [dirLoading, setDirLoading] = useState(false);
+  const [userStats, setUserStats] = useState<AdminUserStatsSummary | null>(null);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [staffUsers, setStaffUsers] = useState<AdminUserRecord[]>([]);
+  const [inspectUid, setInspectUid] = useState<string | null>(null);
+
+  const [securityEvents, setSecurityEvents] = useState<SecurityEvent[]>([]);
+  const [activeSessions, setActiveSessions] = useState<number | null>(null);
+  const [securityLoading, setSecurityLoading] = useState(false);
+
+  const [issues, setIssues] = useState<ReportedIssue[]>([]);
+  const [issuesLoading, setIssuesLoading] = useState(false);
+
+  const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
+
+  // Recruitment & operational states
   const [recruitments, setRecruitments] = useState<Recruitment[]>([]);
   const [events, setEvents] = useState<ExamEvent[]>([]);
   const [sources, setSources] = useState<OfficialSource[]>([]);
-  const [users, setUsers] = useState<UserProfile[]>([]);
-  const [logs, setLogs] = useState<AuditLog[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [opsLoading, setOpsLoading] = useState(false);
+
   const [message, setMessage] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -97,6 +167,10 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
   const [verificationStatus, setVerificationStatus] = useState<VerificationStatus>('pending_review');
   const [sourceNote, setSourceNote] = useState('');
   const [extractedByAI, setExtractedByAI] = useState(false);
+
+  // Delete confirmation modal
+  const [deleteTarget, setDeleteTarget] = useState<Recruitment | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   // AI Extract
   const [rawNotice, setRawNotice] = useState('');
@@ -147,7 +221,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
   const [extendNote, setExtendNote] = useState('');
   const [extending, setExtending] = useState(false);
 
-  // Optional upstream Render API status & full admin sync monitor
+  // Upstream sync state
   const [upstreamStatus, setUpstreamStatus] = useState<{
     configured: boolean;
     baseUrl?: string;
@@ -162,69 +236,433 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
   const [syncingNow, setSyncingNow] = useState(false);
   const [mirroring, setMirroring] = useState(false);
 
-  const loadSyncTelemetry = async () => {
-    if (!user) return;
-    try {
+  const authFetch = useCallback(
+    async (input: string, init?: RequestInit): Promise<Response> => {
+      if (!user) throw new Error('Sign in required.');
       const idToken = await user.getIdToken();
-      const res = await fetch('/api/upstream/sync/status', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
+      const headers = new Headers(init?.headers || {});
+      headers.set('Authorization', `Bearer ${idToken}`);
+      if (init?.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      return fetch(input, { ...init, headers });
+    },
+    [user]
+  );
+
+  const loadMetrics = useCallback(async () => {
+    if (!user || !isAdmin) return;
+    setMetricsLoading(true);
+    try {
+      const res = await authFetch('/api/admin/dashboard');
       if (res.ok) {
-        const data = (await res.json()) as UpstreamSyncStatus;
-        setSyncTelemetry(data);
+        setMetrics((await res.json()) as AdminDashboardMetrics);
       }
     } catch {
-      // Leave null if unable to load telemetry
+      // Leave metrics null if unreachable
+    } finally {
+      setMetricsLoading(false);
     }
-  };
+  }, [authFetch, isAdmin, user]);
 
-  const loadAll = async () => {
-    setLoading(true);
+  const loadUserStats = useCallback(async () => {
+    if (!user || !adminPermissions.viewUsers) return;
     try {
-      const [recs, evs, srcs, usrs, audit] = await Promise.all([
-        fetchAllRecruitmentsAdmin(),
-        fetchAllExamEventsAdmin(),
-        fetchSources(),
-        fetchUsersAdmin(),
-        fetchAuditLogs(),
+      const res = await authFetch('/api/admin/users/stats');
+      if (res.ok) {
+        const data = (await res.json()) as AdminUserStatsSummary;
+        setUserStats(data);
+        if (data.lastSyncedAt) setLastSyncedAt(data.lastSyncedAt);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [adminPermissions.viewUsers, authFetch, user]);
+
+  const loadDirectoryUsers = useCallback(
+    async (params: {
+      q: string;
+      role: string;
+      status: string;
+      provider: string;
+      verified: string;
+      dateFrom: string;
+      dateTo: string;
+      sort: 'newest' | 'oldest';
+      page: number;
+    }) => {
+      if (!user || !adminPermissions.viewUsers) return;
+      setDirLoading(true);
+      try {
+        const qs = new URLSearchParams({
+          page: String(params.page),
+          pageSize: '25',
+          sort: params.sort,
+        });
+        if (params.q) qs.set('q', params.q);
+        if (params.role && params.role !== 'all') qs.set('role', params.role);
+        if (params.status && params.status !== 'all') qs.set('status', params.status);
+        if (params.provider && params.provider !== 'all') qs.set('provider', params.provider);
+        if (params.verified && params.verified !== 'all') qs.set('verified', params.verified);
+        if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
+        if (params.dateTo) qs.set('dateTo', params.dateTo);
+
+        const [res] = await Promise.all([
+          authFetch(`/api/admin/users?${qs.toString()}`),
+          loadUserStats(),
+        ]);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Unable to load users.');
+        const items = (Array.isArray(data.items) ? data.items : []) as AdminUserRecord[];
+        setDirUsers(items);
+        setDirTotal(Number(data.total || items.length));
+        setDirPage(Number(data.page || 1));
+        setDirTotalPages(Number(data.totalPages || 1));
+        if (typeof data.lastSyncedAt === 'string') setLastSyncedAt(data.lastSyncedAt);
+        if (
+          params.page === 1 &&
+          !params.q &&
+          params.role === 'all' &&
+          params.status === 'all' &&
+          params.provider === 'all' &&
+          params.verified === 'all' &&
+          !params.dateFrom &&
+          !params.dateTo
+        ) {
+          setStaffUsers(items.filter((u) => u.role !== 'candidate'));
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to load user directory.');
+      } finally {
+        setDirLoading(false);
+      }
+    },
+    [adminPermissions.viewUsers, authFetch, loadUserStats, user]
+  );
+
+  const loadSecurityEvents = useCallback(
+    async (eventType = 'all', q = '') => {
+      if (!user || !adminPermissions.viewSecurityAnalytics) return;
+      setSecurityLoading(true);
+      try {
+        const qs = new URLSearchParams();
+        if (eventType && eventType !== 'all') qs.set('eventType', eventType);
+        if (q) qs.set('q', q);
+        const res = await authFetch(`/api/admin/security-events?${qs.toString()}`);
+        if (res.ok) {
+          const data = await res.json();
+          setSecurityEvents(Array.isArray(data.items) ? data.items : []);
+          setActiveSessions(typeof data.activeSessions === 'number' ? data.activeSessions : null);
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        setSecurityLoading(false);
+      }
+    },
+    [adminPermissions.viewSecurityAnalytics, authFetch, user]
+  );
+
+  const loadIssues = useCallback(async () => {
+    if (!user || !adminPermissions.reviewIssues) return;
+    setIssuesLoading(true);
+    try {
+      const res = await authFetch('/api/admin/issues');
+      if (res.ok) {
+        const data = await res.json();
+        setIssues(Array.isArray(data.items) ? data.items : []);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setIssuesLoading(false);
+    }
+  }, [adminPermissions.reviewIssues, authFetch, user]);
+
+  const loadAuditLogs = useCallback(
+    async (action = 'all', result = 'all', q = '') => {
+      if (!user || !adminPermissions.viewAuditLogs) return;
+      setLogsLoading(true);
+      try {
+        const qs = new URLSearchParams();
+        if (action && action !== 'all') qs.set('action', action);
+        if (result && result !== 'all') qs.set('result', result);
+        if (q) qs.set('q', q);
+        const res = await authFetch(`/api/admin/audit-logs?${qs.toString()}`);
+        if (res.ok) {
+          const data = await res.json();
+          setLogs(Array.isArray(data.items) ? data.items : []);
+        } else {
+          setLogs(await fetchAuditLogs());
+        }
+      } catch {
+        setLogs(await fetchAuditLogs().catch(() => []));
+      } finally {
+        setLogsLoading(false);
+      }
+    },
+    [adminPermissions.viewAuditLogs, authFetch, user]
+  );
+
+  const loadSyncTelemetry = useCallback(async () => {
+    if (!user || !isAdmin) return;
+    try {
+      const res = await authFetch('/api/upstream/sync/status');
+      if (res.ok) {
+        setSyncTelemetry((await res.json()) as UpstreamSyncStatus);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [authFetch, isAdmin, user]);
+
+  const loadOperationalData = useCallback(async () => {
+    if (!isAdmin) return;
+    setOpsLoading(true);
+    try {
+      const [recs, evs, srcs] = await Promise.all([
+        adminPermissions.manageRecruitments ? fetchAllRecruitmentsAdmin() : Promise.resolve([]),
+        adminPermissions.manageRecruitments ? fetchAllExamEventsAdmin() : Promise.resolve([]),
+        adminPermissions.manageSources ? fetchSources() : Promise.resolve([]),
       ]);
       setRecruitments(recs);
       setEvents(evs);
       setSources(srcs);
-      setUsers(usrs);
-      setLogs(audit);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to load admin records.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load recruitment records.');
     } finally {
-      setLoading(false);
+      setOpsLoading(false);
     }
-  };
+  }, [adminPermissions.manageRecruitments, adminPermissions.manageSources, isAdmin]);
 
   useEffect(() => {
-    if (isAdmin) {
-      loadAll();
-      loadSyncTelemetry();
+    if (isAdmin && user) {
+      void loadMetrics();
+      void loadOperationalData();
+      void loadSyncTelemetry();
+      if (adminPermissions.viewUsers) {
+        void loadDirectoryUsers({
+          q: '',
+          role: 'all',
+          status: 'all',
+          provider: 'all',
+          verified: 'all',
+          dateFrom: '',
+          dateTo: '',
+          sort: 'newest',
+          page: 1,
+        });
+      }
+      if (adminPermissions.viewSecurityAnalytics) {
+        void loadSecurityEvents();
+      }
+      if (adminPermissions.reviewIssues) {
+        void loadIssues();
+      }
+      if (adminPermissions.viewAuditLogs) {
+        void loadAuditLogs();
+      }
       fetch('/api/upstream/status')
         .then((r) => r.json())
         .then((d) => setUpstreamStatus(d))
         .catch(() => setUpstreamStatus(null));
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAdmin, user]);
+  }, [
+    adminPermissions.reviewIssues,
+    adminPermissions.viewAuditLogs,
+    adminPermissions.viewSecurityAnalytics,
+    adminPermissions.viewUsers,
+    isAdmin,
+    loadAuditLogs,
+    loadDirectoryUsers,
+    loadIssues,
+    loadMetrics,
+    loadOperationalData,
+    loadSecurityEvents,
+    loadSyncTelemetry,
+    user,
+  ]);
+
+  // Real-time Firestore listener on `users` collection — automatically updates Admin Console on new registrations/changes
+  // Disconnected cleanly on logout or unmount!
+  useEffect(() => {
+    if (!authReady || !user || !isAdmin || !adminPermissions.viewUsers) {
+      setRealtimeConnected(false);
+      return undefined;
+    }
+
+    let firstSnapshot = true;
+    const usersQuery = query(collection(db, 'users'), limit(250));
+    const unsubscribe = onSnapshot(
+      usersQuery,
+      () => {
+        setRealtimeConnected(true);
+        setLastSyncedAt(new Date().toISOString());
+        if (firstSnapshot) {
+          firstSnapshot = false;
+          return;
+        }
+        void loadUserStats();
+        void loadMetrics();
+        void loadDirectoryUsers({
+          q: '',
+          role: 'all',
+          status: 'all',
+          provider: 'all',
+          verified: 'all',
+          dateFrom: '',
+          dateTo: '',
+          sort: 'newest',
+          page: 1,
+        });
+      },
+      () => {
+        setRealtimeConnected(false);
+      }
+    );
+
+    return () => {
+      unsubscribe();
+      setRealtimeConnected(false);
+    };
+  }, [adminPermissions.viewUsers, authReady, isAdmin, loadDirectoryUsers, loadMetrics, loadUserStats, user]);
+
+  if (!authReady) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-24 text-center">
+        <Loader2 className="w-8 h-8 animate-spin text-[#7050D8] mx-auto mb-3" />
+        <p className="text-sm text-[#77718B]">Verifying administrator identity…</p>
+      </div>
+    );
+  }
 
   if (!user || !isAdmin) {
     return (
       <div className="max-w-xl mx-auto px-4 py-20 text-center">
-        <div className="elevated-card rounded-3xl p-10">
-          <ShieldCheck className="w-10 h-10 text-[#7050D8] mx-auto mb-4" />
-          <h1 className="font-display text-2xl font-bold text-[#211B35]">Administrator access required</h1>
-          <p className="mt-2 text-sm text-[#77718B]">
-            This control centre is restricted to verified GovCareer administrators and recruitment verifiers.
+        <div className="rounded-3xl bg-white border border-[#D9C8FF] p-10 shadow-sm space-y-4">
+          <ShieldCheck className="w-10 h-10 text-[#7050D8] mx-auto" />
+          <h1 className="font-display text-2xl font-bold text-[#211B35]">
+            Administrator access required
+          </h1>
+          <p className="text-sm text-[#77718B] leading-relaxed">
+            This console is strictly restricted to the two authorised GovCareer Super Administrators and explicitly assigned staff accounts. Server-side identity verification denied access for this session.
           </p>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            {onNavigate && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('auth')}
+                  className="px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('home')}
+                  className="px-5 py-2.5 rounded-xl bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] text-xs font-semibold cursor-pointer"
+                >
+                  Return to Home
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
     );
   }
+
+  // Export CSV via protected backend route
+  const handleExportUsersCsv = async () => {
+    setErrorMsg('');
+    try {
+      const res = await authFetch('/api/admin/users/export');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Export failed.' }));
+        throw new Error(err.error || 'Export failed.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `govcareer-users-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setMessage('User directory CSV exported and logged in the immutable audit ledger.');
+      void loadAuditLogs();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'CSV export failed.');
+    }
+  };
+
+  const handleFetchUserDetail = async (uid: string): Promise<AdminUserDetail> => {
+    const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to inspect user profile.');
+    void loadAuditLogs();
+    return data as AdminUserDetail;
+  };
+
+  const handleChangeUserStatus = async (uid: string, status: 'active' | 'suspended', reason: string) => {
+    const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status, reason }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to update account status.');
+    void loadMetrics();
+    void loadSecurityEvents();
+    void loadAuditLogs();
+  };
+
+  const handleChangeUserRole = async (
+    uid: string,
+    role: Exclude<UserRole, 'super_admin'>,
+    reason?: string
+  ) => {
+    const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/role`, {
+      method: 'POST',
+      body: JSON.stringify({ role, reason }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to update user role.');
+    void loadMetrics();
+    void loadSecurityEvents();
+    void loadAuditLogs();
+  };
+
+  const handlePasswordReset = async (uid: string): Promise<string> => {
+    const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/password-reset`, {
+      method: 'POST',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to trigger password reset.');
+    void loadSecurityEvents();
+    void loadAuditLogs();
+    return String(data.message || 'Password-reset email dispatched.');
+  };
+
+  const handleUpdateIssue = async (
+    issueId: string,
+    status: ReportedIssue['status'],
+    adminNotes: string
+  ) => {
+    setErrorMsg('');
+    const res = await authFetch(`/api/admin/issues/${encodeURIComponent(issueId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, adminNotes }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setErrorMsg(data.error || 'Unable to update issue.');
+      throw new Error(data.error || 'Unable to update issue.');
+    }
+    setMessage(`Updated reported issue ${issueId} to ${status}.`);
+    await loadIssues();
+    void loadAuditLogs();
+  };
 
   const resetRecForm = () => {
     setEditingId('');
@@ -296,11 +734,33 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
       );
       setMessage(editingId ? 'Recruitment record updated.' : 'Recruitment record saved.');
       resetRecForm();
-      await loadAll();
+      await loadOperationalData();
+      void loadMetrics();
+      void loadAuditLogs();
       await onDataChanged();
       setTab('recruitments');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to save recruitment record.');
+    }
+  };
+
+  const handleConfirmDeleteRecruitment = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setMessage('');
+    setErrorMsg('');
+    try {
+      await deleteRecruitmentAdmin(deleteTarget.id, user.uid, user.email || 'admin');
+      setMessage(`Deleted recruitment record "${deleteTarget.title}".`);
+      setDeleteTarget(null);
+      await loadOperationalData();
+      void loadMetrics();
+      void loadAuditLogs();
+      await onDataChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to delete recruitment record.');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -309,9 +769,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
     setErrorMsg('');
     setMessage('');
     try {
-      const res = await fetch('/api/ai/extract-notice', {
+      const res = await authFetch('/api/ai/extract-notice', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ noticeText: rawNotice, sourceUrl: rawSourceUrl }),
       });
       const data = await res.json();
@@ -358,7 +817,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
     try {
       const count = await initializeCanonicalDirectory(user.uid, user.email || 'admin');
       setMessage(`Registered ${count} official Indian government authorities and sources in Firestore.`);
-      await loadAll();
+      await loadOperationalData();
+      void loadAuditLogs();
       await onDataChanged();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to initialize directory.');
@@ -372,12 +832,12 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
     setMessage('');
     setErrorMsg('');
     try {
-      const res = await fetch('/api/sources/check', {
+      const res = await authFetch('/api/sources/check', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: src.recruitmentUrl }),
       });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Source check failed.');
       await updateSourceHealth(
         src.id,
         {
@@ -389,7 +849,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
         user.email || 'admin'
       );
       setMessage(`${src.orgName}: HTTP ${data.statusCode || 'ERR'} (${data.responseTimeMs}ms)`);
-      await loadAll();
+      await loadOperationalData();
+      void loadAuditLogs();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Source check failed.');
     } finally {
@@ -403,9 +864,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
     setErrorMsg('');
     setScanResult(null);
     try {
-      const res = await fetch('/api/sources/inspect-feed', {
+      const res = await authFetch('/api/sources/inspect-feed', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: src.recruitmentUrl }),
       });
       const data = await res.json();
@@ -444,9 +904,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
         effectiveDeadline: r.effectiveDeadline,
         deadlineExtended: r.deadlineExtended,
       }));
-      const res = await fetch('/api/lifecycle/evaluate', {
+      const res = await authFetch('/api/lifecycle/evaluate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ recruitments: payload }),
       });
       const data = await res.json();
@@ -461,7 +920,9 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
         setMessage(
           `IST Expiry Sweep (${data.todayIST}): Applied ${applied} status transition(s) and preserved expired notices in archive.`
         );
-        await loadAll();
+        await loadOperationalData();
+        void loadMetrics();
+        void loadAuditLogs();
         await onDataChanged();
       } else {
         setMessage(`IST Expiry Sweep (${data.todayIST}): All ${data.summary?.total || 0} records are already up to date.`);
@@ -491,7 +952,9 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
       setExtendTarget(null);
       setExtendDate('');
       setExtendNote('');
-      await loadAll();
+      await loadOperationalData();
+      void loadMetrics();
+      void loadAuditLogs();
       await onDataChanged();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to extend deadline.');
@@ -501,22 +964,15 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
   };
 
   const handleSyncNow = async () => {
-    if (!user) return;
     setSyncingNow(true);
     setMessage('');
     setErrorMsg('');
     try {
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/upstream/sync/now', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-      });
+      const res = await authFetch('/api/upstream/sync/now', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Manual upstream sync failed.');
       if (data.status) setSyncTelemetry(data.status as UpstreamSyncStatus);
+      await loadMetrics();
       await onDataChanged();
       if (data.ok) {
         setMessage(
@@ -533,7 +989,6 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
   };
 
   const handleMirrorToFirestore = async () => {
-    if (!user) return;
     setMirroring(true);
     setMessage('');
     setErrorMsg('');
@@ -543,9 +998,17 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
       if (!res.ok || !Array.isArray(data.items) || data.items.length === 0) {
         throw new Error('No synchronized upstream records available to mirror.');
       }
-      const result = await mirrorUpstreamToFirestore(data.items as Recruitment[], user.uid, user.email || 'admin');
-      setMessage(`Mirrored ${result.saved} real recruitment record(s) into Firestore (${result.skippedNewerLocal} unchanged or newer local preserved).`);
-      await loadAll();
+      const result = await mirrorUpstreamToFirestore(
+        data.items as Recruitment[],
+        user.uid,
+        user.email || 'admin'
+      );
+      setMessage(
+        `Mirrored ${result.saved} real recruitment record(s) into Firestore (${result.skippedNewerLocal} unchanged or newer local preserved).`
+      );
+      await loadOperationalData();
+      void loadMetrics();
+      void loadAuditLogs();
       await onDataChanged();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to mirror records into Firestore.');
@@ -580,733 +1043,904 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
       setEvUrl('');
       setEvInstructions('');
       setMessage('Published verified examination/result release.');
-      await loadAll();
+      await loadOperationalData();
+      void loadAuditLogs();
       await onDataChanged();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not publish exam event.');
     }
   };
 
-  const pendingCount = recruitments.filter((r) => r.verificationStatus === 'pending_review').length;
-  const publishedCount = recruitments.filter((r) =>
-    ['verified', 'published', 'amended', 'closing_soon'].includes(r.verificationStatus)
-  ).length;
+  const handleAdminSignOut = async () => {
+    const ok = await signOut();
+    if (!ok) return;
+    setDirUsers([]);
+    setDirTotal(0);
+    setDirPage(1);
+    setDirTotalPages(1);
+    setUserStats(null);
+    setRealtimeConnected(false);
+    setLastSyncedAt(null);
+    setStaffUsers([]);
+    setMetrics(null);
+    setSecurityEvents([]);
+    setActiveSessions(null);
+    setIssues([]);
+    setLogs([]);
+    setRecruitments([]);
+    setEvents([]);
+    setSources([]);
+    setSyncTelemetry(null);
+    setMobileNavOpen(false);
+    onNavigate?.('auth');
+  };
+
+  const navGroups: Array<{
+    label: string;
+    items: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }>; visible: boolean }>;
+  }> = [
+    {
+      label: 'Governance',
+      items: [
+        { id: 'overview', label: 'Overview', icon: Activity, visible: true },
+        { id: 'users', label: `User Management${dirTotal ? ` (${dirTotal})` : ''}`, icon: Users, visible: adminPermissions.viewUsers },
+        { id: 'security', label: 'Security Monitor', icon: ShieldAlert, visible: adminPermissions.viewSecurityAnalytics },
+        { id: 'issues', label: `Reported Issues${issues.length ? ` (${issues.length})` : ''}`, icon: MessageSquareWarning, visible: adminPermissions.reviewIssues },
+        { id: 'roles', label: 'Roles & Access', icon: KeyRound, visible: adminPermissions.manageRoles || adminPermissions.viewUsers },
+        { id: 'audit', label: 'Audit Logs', icon: History, visible: adminPermissions.viewAuditLogs },
+      ],
+    },
+    {
+      label: 'Recruitment Operations',
+      items: [
+        { id: 'sync', label: `Upstream Sync${syncTelemetry ? ` (${syncTelemetry.activeCount})` : ''}`, icon: RefreshCw, visible: adminPermissions.manageRecruitments },
+        { id: 'recruitments', label: `Recruitments (${recruitments.length})`, icon: FilePlus2, visible: adminPermissions.manageRecruitments },
+        { id: 'ai_extract', label: 'AI Extraction', icon: Sparkles, visible: adminPermissions.manageRecruitments },
+        { id: 'exams', label: 'Exams & Results', icon: Calendar, visible: adminPermissions.manageRecruitments },
+        { id: 'sources', label: `Sources (${sources.length})`, icon: Globe, visible: adminPermissions.manageSources },
+      ],
+    },
+  ];
+
+  const activeNavLabel =
+    navGroups.flatMap((g) => g.items).find((i) => i.id === tab)?.label || 'Overview';
+
+  const selectTab = (next: AdminTab) => {
+    setTab(next);
+    setMobileNavOpen(false);
+    setMessage('');
+    setErrorMsg('');
+  };
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
-        <div>
-          <p className="text-xs font-semibold text-[#7050D8]">Control Centre</p>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#211B35]">
-            GovCareer Admin Console
-          </h1>
-        </div>
-        <button
-          onClick={loadAll}
-          disabled={loading}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-[#D9C8FF] text-xs font-semibold text-[#211B35] hover:bg-[#F3EEFF] self-start cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh Data
-        </button>
-      </div>
+    <div className="min-h-[calc(100vh-4rem)] bg-[#FAF9FD]">
+      <div className="max-w-[1440px] mx-auto flex flex-col lg:flex-row">
+        {/* Desktop Sidebar */}
+        <aside className="hidden lg:flex lg:flex-col lg:w-64 shrink-0 border-r border-[#7050D8]/12 bg-white lg:min-h-[calc(100vh-4rem)] lg:sticky lg:top-16 p-4 justify-between">
+          <div className="space-y-6">
+            <div className="rounded-2xl bg-[#F3EEFF]/60 border border-[#D9C8FF] p-3.5">
+              <div className="flex items-center gap-2 text-[#7050D8]">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span className="text-xs font-bold">{ROLE_LABELS[adminRole]}</span>
+              </div>
+              <p className="mt-1 text-[11px] font-medium text-[#211B35] truncate">{user.email}</p>
+            </div>
 
-      {/* Tab Bar */}
-      <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-[#F3EEFF] w-fit mb-6">
-        {[
-          { id: 'overview' as const, label: 'Overview', icon: Activity },
-          { id: 'sync' as const, label: `Upstream Sync${syncTelemetry ? ` (${syncTelemetry.activeCount})` : ''}`, icon: RefreshCw },
-          { id: 'recruitments' as const, label: `Recruitments (${recruitments.length})`, icon: FilePlus2 },
-          { id: 'ai_extract' as const, label: 'AI Extraction', icon: Sparkles },
-          { id: 'exams' as const, label: 'Exams & Results', icon: Calendar },
-          { id: 'sources' as const, label: `Sources (${sources.length})`, icon: Globe },
-          { id: 'users' as const, label: `Users (${users.length})`, icon: Users },
-          { id: 'audit' as const, label: 'Audit Logs', icon: History },
-        ].map((t) => {
-          const Icon = t.icon;
-          return (
+            <nav className="space-y-5">
+              {navGroups.map((group) => {
+                const visibleItems = group.items.filter((i) => i.visible);
+                if (visibleItems.length === 0) return null;
+                return (
+                  <div key={group.label} className="space-y-1">
+                    <p className="px-3 text-[11px] font-semibold text-[#77718B]">{group.label}</p>
+                    {visibleItems.map((item) => {
+                      const Icon = item.icon;
+                      const active = tab === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => selectTab(item.id)}
+                          className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-left cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#F3EEFF] text-[#7050D8]'
+                              : 'text-[#77718B] hover:bg-[#FAF9FD] hover:text-[#211B35]'
+                          }`}
+                        >
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div className="mt-6 space-y-1.5 border-t border-[#7050D8]/10 pt-4">
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('home')}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-[#77718B] hover:bg-[#FAF9FD] hover:text-[#211B35] cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to Public Site
+              </button>
+            )}
             <button
-              key={t.id}
-              onClick={() => setTab(t.id)}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                tab === t.id ? 'bg-white text-[#7050D8] shadow-sm' : 'text-[#77718B] hover:text-[#211B35]'
-              }`}
+              type="button"
+              onClick={() => void handleAdminSignOut()}
+              disabled={signingOut}
+              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-60"
             >
-              <Icon className="w-3.5 h-3.5" />
-              {t.label}
+              {signingOut ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogOut className="w-4 h-4" />}
+              {signingOut ? 'Signing Out…' : 'Sign Out'}
             </button>
-          );
-        })}
-      </div>
-
-      {message && (
-        <div className="mb-5 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-4 py-3 text-xs font-semibold text-[#15803D] flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          {message}
-        </div>
-      )}
-      {errorMsg && (
-        <div className="mb-5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 text-xs font-semibold text-[#B91C1C]">
-          {errorMsg}
-        </div>
-      )}
-
-      {tab === 'overview' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-            {[
-              { label: 'Registered Users', val: users.length },
-              { label: 'Active Notices', val: publishedCount },
-              { label: 'Pending Review', val: pendingCount },
-              { label: 'Official Sources', val: sources.length },
-              { label: 'Exam Releases', val: events.length },
-            ].map((stat) => (
-              <div key={stat.label} className="elevated-card rounded-2xl p-5">
-                <p className="text-xs text-[#77718B]">{stat.label}</p>
-                <p className="mt-1 font-display text-2xl font-bold text-[#211B35] font-mono-num">
-                  {stat.val}
-                </p>
-              </div>
-            ))}
           </div>
+        </aside>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            <div className="elevated-card rounded-3xl p-6 space-y-3">
-              <Database className="w-6 h-6 text-[#7050D8]" />
-              <h2 className="font-display text-lg font-bold text-[#211B35]">Canonical Indian Directory</h2>
-              <p className="text-sm text-[#77718B]">
-                Register 30 official Indian recruitment organisations (UPSC, SSC, RRB, Army, Navy, Air Force, RBI, SBI, IBPS, ISRO, DRDO, PSUs, APPSC, TGPSC, etc.) and their official URLs into Firestore with accurate manual monitoring status.
-              </p>
+        {/* Main Content */}
+        <div className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6">
+          {/* Header Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
               <button
-                onClick={handleInitDirectory}
-                disabled={initLoading}
-                className="px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                type="button"
+                aria-label="Open console navigation"
+                onClick={() => setMobileNavOpen(true)}
+                className="lg:hidden p-2 rounded-xl bg-white border border-[#D9C8FF] text-[#211B35] cursor-pointer"
               >
-                {initLoading ? 'Synchronizing…' : 'Initialize / Sync Official Directory'}
+                <Menu className="w-4 h-4" />
               </button>
-            </div>
-
-            <div className="elevated-card rounded-3xl p-6 space-y-3">
-              <Clock className="w-6 h-6 text-[#7050D8]" />
-              <h2 className="font-display text-lg font-bold text-[#211B35]">IST Expiry & Archive Sweep</h2>
-              <p className="text-sm text-[#77718B]">
-                Evaluate every recruitment against today&apos;s date in Asia/Kolkata (IST), honouring extended deadlines. Expired notices are archived and logged — never deleted.
-              </p>
-              <button
-                onClick={handleRunExpirySweep}
-                disabled={sweeping}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {sweeping && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {sweeping ? 'Evaluating IST Deadlines…' : 'Run IST Expiry Sweep'}
-              </button>
-              {sweepResult && (
-                <p className="text-xs text-[#77718B] font-mono-num">
-                  {sweepResult.todayIST}: {sweepResult.summary.active} active · {sweepResult.summary.closingSoon} closing soon · {sweepResult.summary.extended} extended · {sweepResult.summary.expired} archived · {sweepResult.transitions.length} transition(s)
-                </p>
-              )}
-            </div>
-
-            <div className="elevated-card rounded-3xl p-6 space-y-3">
-              <Sparkles className="w-6 h-6 text-[#7050D8]" />
-              <h2 className="font-display text-lg font-bold text-[#211B35]">AI-Assisted Notice Verification</h2>
-              <p className="text-sm text-[#77718B]">
-                Paste text from an official recruitment PDF or press release to extract structured fields into the review queue. Every missing field stays blank for human verification before publication.
-              </p>
-              <button
-                onClick={() => setTab('ai_extract')}
-                className="px-5 py-2.5 rounded-xl bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] text-xs font-semibold cursor-pointer"
-              >
-                Open AI Extraction Tool
-              </button>
-            </div>
-          </div>
-
-          {upstreamStatus && (
-            <div className="rounded-2xl bg-[#FAF9FD] border border-[#7050D8]/15 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
               <div>
-                <p className="font-semibold text-[#211B35]">
-                  Live Upstream Integration ({upstreamStatus.baseUrl || 'https://govcareer.onrender.com'})
+                <p className="text-[11px] font-semibold text-[#7050D8]">
+                  GovCareer Console · {ROLE_LABELS[adminRole]}
                 </p>
-                <p className="text-[#77718B] mt-0.5">
-                  {upstreamStatus.reachable
-                    ? `Connected (HTTP ${upstreamStatus.statusCode}) · ${upstreamStatus.activeCount ?? 0} active · ${upstreamStatus.archivedCount ?? 0} archived · ${upstreamStatus.totalSynced ?? 0} synced.`
-                    : upstreamStatus.message || `Unreachable (HTTP ${upstreamStatus.statusCode}).`}
-                </p>
+                <h1 className="font-display text-xl sm:text-2xl font-bold text-[#211B35]">
+                  {activeNavLabel}
+                </h1>
               </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 self-start">
               <button
-                onClick={() => setTab('sync')}
-                className="text-[#7050D8] font-semibold hover:underline whitespace-nowrap cursor-pointer"
+                type="button"
+                onClick={() => {
+                  void loadMetrics();
+                  void loadOperationalData();
+                  void loadSyncTelemetry();
+                  if (adminPermissions.viewUsers) void loadUserStats();
+                  if (adminPermissions.viewAuditLogs) void loadAuditLogs();
+                }}
+                disabled={opsLoading || metricsLoading}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-[#D9C8FF] text-xs font-semibold text-[#211B35] hover:bg-[#F3EEFF] cursor-pointer disabled:opacity-60"
               >
-                Open Sync Monitor →
+                <RefreshCw className={`w-3.5 h-3.5 ${opsLoading || metricsLoading ? 'animate-spin' : ''}`} />
+                Refresh Console
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAdminSignOut()}
+                disabled={signingOut}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-[#FECACA] text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-60"
+              >
+                {signingOut ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LogOut className="w-3.5 h-3.5" />}
+                {signingOut ? 'Signing Out…' : 'Sign Out'}
+              </button>
+            </div>
+          </div>
+
+          {signOutError && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 text-xs font-semibold text-[#B91C1C]">
+              {signOutError}
+            </div>
+          )}
+
+          {message && (
+            <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-4 py-3 text-xs font-semibold text-[#15803D] flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                {message}
+              </span>
+              <button type="button" onClick={() => setMessage('')} className="cursor-pointer">
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
-        </div>
-      )}
-
-      {tab === 'sync' && (
-        <div className="space-y-6">
-          <div className="elevated-card rounded-3xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div>
-              <p className="text-xs font-semibold text-[#7050D8]">Live Upstream Synchronization Monitor</p>
-              <h2 className="font-display text-xl font-bold text-[#211B35] mt-0.5">
-                {syncTelemetry?.baseUrl || upstreamStatus?.baseUrl || 'https://govcareer.onrender.com'}
-              </h2>
-              <p className="text-xs text-[#77718B] mt-1">
-                Status:{' '}
-                <span className={`font-semibold ${syncTelemetry?.connected ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
-                  {syncTelemetry?.connected ? 'Connected & Active' : 'Disconnected / Pending'}
-                </span>
-                {syncTelemetry?.lastSuccessAt ? ` · Last sync: ${syncTelemetry.lastSuccessAt}` : ''}
-                {syncTelemetry?.nextScheduledAt ? ` · Next scheduled: ${syncTelemetry.nextScheduledAt}` : ''}
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2.5 shrink-0">
-              <button
-                onClick={handleSyncNow}
-                disabled={syncingNow}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {syncingNow ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                {syncingNow ? 'Syncing Upstream…' : 'Sync Now'}
-              </button>
-              <button
-                onClick={handleMirrorToFirestore}
-                disabled={mirroring}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {mirroring && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {mirroring ? 'Mirroring…' : 'Mirror to Firestore'}
+          {errorMsg && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 text-xs font-semibold text-[#B91C1C] flex items-center justify-between gap-2">
+              <span>{errorMsg}</span>
+              <button type="button" onClick={() => setErrorMsg('')} className="cursor-pointer">
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
-          </div>
+          )}
 
-          {syncTelemetry ? (
-            <>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                {[
-                  { label: 'Total Upstream', val: syncTelemetry.totalUpstream },
-                  { label: 'Total Synchronized', val: syncTelemetry.totalSynced },
-                  { label: 'Active (IST)', val: syncTelemetry.activeCount },
-                  { label: 'Expired / Archived', val: syncTelemetry.archivedCount },
-                  { label: 'Newly Imported', val: syncTelemetry.newlyImported },
-                  { label: 'Updated Records', val: syncTelemetry.updatedCount },
-                  { label: 'Duplicates Skipped', val: syncTelemetry.duplicatesSkipped },
-                  { label: 'Failed Sync Count', val: syncTelemetry.failedSyncCount },
-                ].map((m) => (
-                  <div key={m.label} className="elevated-card rounded-2xl p-4">
-                    <p className="text-xs text-[#77718B]">{m.label}</p>
-                    <p className="mt-1 font-display text-2xl font-bold text-[#211B35] font-mono-num">{m.val}</p>
-                  </div>
-                ))}
+          {/* Tab Content */}
+          {tab === 'overview' && (
+            <AdminOverviewSection
+              metrics={metrics}
+              loading={metricsLoading}
+              onRefresh={() => void loadMetrics()}
+              onInitDirectory={() => void handleInitDirectory()}
+              initLoading={initLoading}
+              onRunExpirySweep={() => void handleRunExpirySweep()}
+              sweeping={sweeping}
+              sweepResult={sweepResult}
+              onGoTab={(next) => selectTab(next)}
+              upstreamStatus={upstreamStatus}
+              canManageRecruitments={adminPermissions.manageRecruitments}
+              canViewUsers={adminPermissions.viewUsers}
+              canViewSecurity={adminPermissions.viewSecurityAnalytics}
+            />
+          )}
+
+          {tab === 'users' && adminPermissions.viewUsers && (
+            <AdminUsersSection
+              users={dirUsers}
+              total={dirTotal}
+              page={dirPage}
+              totalPages={dirTotalPages}
+              loading={dirLoading}
+              realtimeConnected={realtimeConnected}
+              userStats={userStats}
+              lastSyncedAt={lastSyncedAt}
+              isSuperAdmin={isSuperAdmin}
+              canManageStatus={adminPermissions.manageAccountStatus}
+              canManageRoles={adminPermissions.manageRoles}
+              canExport={adminPermissions.exportUserData}
+              inspectUid={inspectUid}
+              onClearInspectUid={() => setInspectUid(null)}
+              onLoadUsers={loadDirectoryUsers}
+              onExportCsv={handleExportUsersCsv}
+              onFetchUserDetail={handleFetchUserDetail}
+              onChangeStatus={handleChangeUserStatus}
+              onChangeRole={handleChangeUserRole}
+              onPasswordReset={handlePasswordReset}
+            />
+          )}
+
+          {tab === 'security' && adminPermissions.viewSecurityAnalytics && (
+            <AdminSecuritySection
+              events={securityEvents}
+              activeSessions={activeSessions}
+              loading={securityLoading}
+              onRefresh={(eventType, q) => void loadSecurityEvents(eventType, q)}
+            />
+          )}
+
+          {tab === 'issues' && adminPermissions.reviewIssues && (
+            <AdminIssuesSection
+              issues={issues}
+              loading={issuesLoading}
+              onRefresh={() => void loadIssues()}
+              onUpdateIssue={handleUpdateIssue}
+            />
+          )}
+
+          {tab === 'roles' && (adminPermissions.manageRoles || adminPermissions.viewUsers) && (
+            <AdminRolesSection
+              staffUsers={staffUsers}
+              isSuperAdmin={isSuperAdmin}
+              onOpenUser={(uid) => {
+                setInspectUid(uid);
+                selectTab('users');
+              }}
+            />
+          )}
+
+          {tab === 'audit' && adminPermissions.viewAuditLogs && (
+            <AdminAuditSection
+              logs={logs}
+              loading={logsLoading}
+              onRefresh={(action, result, q) => void loadAuditLogs(action, result, q)}
+            />
+          )}
+
+          {tab === 'sync' && adminPermissions.manageRecruitments && (
+            <div className="space-y-6">
+              <div className="rounded-3xl bg-white border border-[#7050D8]/12 p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <p className="text-xs font-semibold text-[#7050D8]">Live Upstream Synchronization Monitor</p>
+                  <h2 className="font-display text-xl font-bold text-[#211B35] mt-0.5">
+                    {syncTelemetry?.baseUrl || upstreamStatus?.baseUrl || 'https://govcareer.onrender.com'}
+                  </h2>
+                  <p className="text-xs text-[#77718B] mt-1">
+                    Status:{' '}
+                    <span className={`font-semibold ${syncTelemetry?.connected ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
+                      {syncTelemetry?.connected ? 'Connected & Active' : 'Disconnected / Pending'}
+                    </span>
+                    {syncTelemetry?.lastSuccessAt ? ` · Last sync: ${syncTelemetry.lastSuccessAt}` : ''}
+                    {syncTelemetry?.nextScheduledAt ? ` · Next scheduled: ${syncTelemetry.nextScheduledAt}` : ''}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleSyncNow}
+                    disabled={syncingNow}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {syncingNow ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    {syncingNow ? 'Syncing Upstream…' : 'Sync Now'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleMirrorToFirestore}
+                    disabled={mirroring}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {mirroring && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {mirroring ? 'Mirroring…' : 'Mirror to Firestore'}
+                  </button>
+                </div>
               </div>
 
-              <div className="elevated-card rounded-3xl overflow-hidden">
-                <div className="px-6 py-4 border-b border-[#7050D8]/10">
-                  <h3 className="font-display text-base font-bold text-[#211B35]">Upstream Endpoint Health</h3>
+              {syncTelemetry ? (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                    {[
+                      { label: 'Total Upstream', val: syncTelemetry.totalUpstream },
+                      { label: 'Total Synchronized', val: syncTelemetry.totalSynced },
+                      { label: 'Active (IST)', val: syncTelemetry.activeCount },
+                      { label: 'Expired / Archived', val: syncTelemetry.archivedCount },
+                      { label: 'Newly Imported', val: syncTelemetry.newlyImported },
+                      { label: 'Updated Records', val: syncTelemetry.updatedCount },
+                      { label: 'Duplicates Skipped', val: syncTelemetry.duplicatesSkipped },
+                      { label: 'Failed Sync Count', val: syncTelemetry.failedSyncCount },
+                    ].map((m) => (
+                      <div key={m.label} className="rounded-2xl bg-white border border-[#7050D8]/12 p-4">
+                        <p className="text-xs text-[#77718B]">{m.label}</p>
+                        <p className="mt-1 font-display text-2xl font-bold text-[#211B35] font-mono-num">{m.val}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="rounded-3xl bg-white border border-[#7050D8]/12 overflow-hidden">
+                    <div className="px-6 py-4 border-b border-[#7050D8]/10">
+                      <h3 className="font-display text-base font-bold text-[#211B35]">Upstream Endpoint Health</h3>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#FAF9FD] text-[#77718B] font-semibold">
+                          <tr>
+                            <th className="py-3 px-4">Endpoint</th>
+                            <th className="py-3 px-4">Status</th>
+                            <th className="py-3 px-4">HTTP</th>
+                            <th className="py-3 px-4">Latency</th>
+                            <th className="py-3 px-4">Items / Note</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#7050D8]/10">
+                          {Object.values(syncTelemetry.endpoints).map((ep) => (
+                            <tr key={ep.endpoint}>
+                              <td className="py-3 px-4 font-mono-num font-semibold text-[#211B35]">{ep.endpoint}</td>
+                              <td className={`py-3 px-4 font-semibold ${ep.ok ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
+                                {ep.ok ? 'Healthy' : 'Error'}
+                              </td>
+                              <td className="py-3 px-4 font-mono-num text-[#77718B]">{ep.statusCode || '—'}</td>
+                              <td className="py-3 px-4 font-mono-num text-[#77718B]">{ep.latencyMs}ms</td>
+                              <td className="py-3 px-4 text-[#77718B]">
+                                {ep.error ? ep.error : typeof ep.itemCount === 'number' ? `${ep.itemCount} records` : 'OK'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {syncTelemetry.upstreamScheduler && (
+                    <div className="rounded-2xl bg-[#F3EEFF]/45 border border-[#D9C8FF] p-5 text-xs space-y-1 text-[#77718B]">
+                      <p className="font-bold text-[#211B35]">Upstream Source-Monitoring Scheduler (/api/health)</p>
+                      <p>
+                        Auto-expiry: <span className="font-semibold text-[#211B35]">{syncTelemetry.upstreamScheduler.autoExpiryEnabled ? 'Enabled' : 'Disabled'}</span>
+                        {' · '}Upstream IST Date: <span className="font-mono-num font-semibold text-[#211B35]">{syncTelemetry.upstreamScheduler.istToday || syncTelemetry.istToday}</span>
+                        {' · '}Official Sources: <span className="font-mono-num font-semibold text-[#211B35]">{syncTelemetry.upstreamScheduler.officialSources ?? syncTelemetry.sourcesSynced}</span>
+                        {syncTelemetry.upstreamScheduler.lastLiveFeedSyncAt && (
+                          <> · Last live feed sync: <span className="font-mono-num text-[#211B35]">{syncTelemetry.upstreamScheduler.lastLiveFeedSyncAt}</span></>
+                        )}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="rounded-3xl bg-white border border-[#7050D8]/12 divide-y divide-[#7050D8]/10">
+                    <div className="px-6 py-4">
+                      <h3 className="font-display text-base font-bold text-[#211B35]">Synchronization Run Logs</h3>
+                    </div>
+                    {syncTelemetry.logs.map((entry, idx) => (
+                      <div key={`${entry.at}-${idx}`} className="px-6 py-3.5 text-xs space-y-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className={`font-semibold ${entry.ok ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
+                            [{entry.trigger}] {entry.summary}
+                          </span>
+                          <span className="font-mono-num text-[#77718B]">{entry.at}</span>
+                        </div>
+                        {entry.error && <p className="text-[#B91C1C]">{entry.error}</p>}
+                      </div>
+                    ))}
+                    {syncTelemetry.logs.length === 0 && (
+                      <p className="px-6 py-6 text-xs text-[#77718B]">No synchronization runs recorded yet.</p>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-3xl bg-white border border-[#7050D8]/12 p-8 text-center text-xs text-[#77718B]">
+                  Click &ldquo;Sync Now&rdquo; to inspect and pull live telemetry from the upstream GovCareer API.
                 </div>
+              )}
+            </div>
+          )}
+
+          {(tab === 'recruitments' || tab === 'ai_extract') && adminPermissions.manageRecruitments && (
+            <div className="space-y-8">
+              {tab === 'ai_extract' && (
+                <div className="rounded-3xl bg-[#F3EEFF]/45 border border-[#D9C8FF] p-6 space-y-4">
+                  <h2 className="font-display text-lg font-bold text-[#211B35]">
+                    Extract Fields from Official Notice Text
+                  </h2>
+                  <input
+                    type="url"
+                    value={rawSourceUrl}
+                    onChange={(e) => setRawSourceUrl(e.target.value)}
+                    placeholder="Official source URL (https://...)"
+                    className="w-full h-10 px-3 rounded-xl bg-white border border-[#7050D8]/15 text-sm text-[#211B35]"
+                  />
+                  <textarea
+                    rows={5}
+                    value={rawNotice}
+                    onChange={(e) => setRawNotice(e.target.value)}
+                    placeholder="Paste official recruitment notification text here…"
+                    className="w-full p-3 rounded-xl bg-white border border-[#7050D8]/15 text-sm text-[#211B35]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleExtractAI}
+                    disabled={extracting || rawNotice.trim().length < 30}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {extracting && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {extracting ? 'Extracting with Gemini…' : 'Extract Structured Fields'}
+                  </button>
+                  {missingFields.length > 0 && (
+                    <p className="text-xs text-[#B45309]">
+                      Missing / unspecified fields to verify manually: {missingFields.join(', ')}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <form onSubmit={handleSaveRecruitment} className="rounded-3xl bg-white border border-[#7050D8]/12 p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-display text-lg font-bold text-[#211B35]">
+                    {editingId ? 'Edit Recruitment Record' : 'Publish / Stage Recruitment Notice'}
+                  </h2>
+                  {editingId && (
+                    <button type="button" onClick={resetRecForm} className="text-xs font-semibold text-[#77718B] cursor-pointer">
+                      Cancel edit
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <input required value={orgName} onChange={(e) => setOrgName(e.target.value)} placeholder="Organisation (e.g. UPSC)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Recruitment Title" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs lg:col-span-2" />
+                  <input value={advtNo} onChange={(e) => setAdvtNo(e.target.value)} placeholder="Advt / CEN Number" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <select value={category} onChange={(e) => setCategory(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
+                    {RECRUITMENT_CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+                  </select>
+                  <select value={jurisdiction} onChange={(e) => setJurisdiction(e.target.value as 'central' | 'state')} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
+                    <option value="central">Central</option>
+                    <option value="state">State / UT</option>
+                  </select>
+                  <select value={state} onChange={(e) => setState(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
+                    {INDIAN_STATES_AND_UTS.map((st) => <option key={st} value={st}>{st}</option>)}
+                  </select>
+                  <input type="number" min={0} value={vacancies} onChange={(e) => setVacancies(e.target.value)} placeholder="Vacancies count" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <select value={minQualification} onChange={(e) => setMinQualification(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
+                    {QUALIFICATIONS.map((q) => <option key={q.value} value={q.value}>{q.value}</option>)}
+                  </select>
+                  <input type="number" value={minAge} onChange={(e) => setMinAge(e.target.value)} placeholder="Min Age" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input type="number" value={maxAge} onChange={(e) => setMaxAge(e.target.value)} placeholder="Max Age" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input value={ageCutoffDate} onChange={(e) => setAgeCutoffDate(e.target.value)} placeholder="Age Cutoff (YYYY-MM-DD)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input value={payLevel} onChange={(e) => setPayLevel(e.target.value)} placeholder="Pay Level (e.g. Level 7)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input value={salaryLabel} onChange={(e) => setSalaryLabel(e.target.value)} placeholder="Salary detail" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input value={applicationFee} onChange={(e) => setApplicationFee(e.target.value)} placeholder="Application Fee" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input value={deadline} onChange={(e) => setDeadline(e.target.value)} placeholder="Deadline (YYYY-MM-DD)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input required type="url" value={officialPageUrl} onChange={(e) => setOfficialPageUrl(e.target.value)} placeholder="Official Recruitment URL (required)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs sm:col-span-2" />
+                  <input type="url" value={officialPdfUrl} onChange={(e) => setOfficialPdfUrl(e.target.value)} placeholder="Official PDF URL" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <select value={verificationStatus} onChange={(e) => setVerificationStatus(e.target.value as VerificationStatus)} className="h-10 px-3 rounded-xl bg-[#F3EEFF] border border-[#D9C8FF] text-xs font-semibold text-[#7050D8]">
+                    <option value="pending_review">Pending Review (Draft)</option>
+                    <option value="verified">Verified</option>
+                    <option value="published">Published (Public)</option>
+                    <option value="closing_soon">Closing Soon</option>
+                    <option value="amended">Amended</option>
+                    <option value="closed">Closed / Archived</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </div>
+                <input value={selectionProcess} onChange={(e) => setSelectionProcess(e.target.value)} placeholder="Selection process (e.g. CBT + Skill Test + Document Verification)" className="w-full h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                <input value={sourceNote} onChange={(e) => setSourceNote(e.target.value)} placeholder="Verification notes / source evidence" className="w-full h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+
+                <button type="submit" className="px-6 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer">
+                  {editingId ? 'Save Changes' : 'Save Recruitment Record'}
+                </button>
+              </form>
+
+              <div className="rounded-3xl bg-white border border-[#7050D8]/12 overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#FAF9FD] text-[#77718B] font-semibold">
                       <tr>
-                        <th className="py-3 px-4">Endpoint</th>
+                        <th className="py-3 px-4">Title</th>
+                        <th className="py-3 px-4">Organisation</th>
                         <th className="py-3 px-4">Status</th>
-                        <th className="py-3 px-4">HTTP</th>
-                        <th className="py-3 px-4">Latency</th>
-                        <th className="py-3 px-4">Items / Note</th>
+                        <th className="py-3 px-4">Deadline</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#7050D8]/10">
-                      {Object.values(syncTelemetry.endpoints).map((ep) => (
-                        <tr key={ep.endpoint}>
-                          <td className="py-3 px-4 font-mono-num font-semibold text-[#211B35]">{ep.endpoint}</td>
-                          <td className={`py-3 px-4 font-semibold ${ep.ok ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
-                            {ep.ok ? 'Healthy' : 'Error'}
+                      {recruitments.map((r) => {
+                        const lc = computeLifecycleState(r);
+                        return (
+                          <tr key={r.id}>
+                            <td className="py-3 px-4 font-semibold text-[#211B35]">{r.title}</td>
+                            <td className="py-3 px-4 text-[#77718B]">{r.orgName}</td>
+                            <td className="py-3 px-4 font-semibold text-[#7050D8]">
+                              {lc.statusLabel}
+                              {lc.computedStatus !== r.verificationStatus && (
+                                <span className="ml-1.5 text-[10px] font-normal text-[#B45309]">
+                                  (stored: {r.verificationStatus})
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 font-mono-num text-[#77718B]">
+                              {lc.effectiveDeadline || '—'}
+                              {lc.deadlineExtended && lc.originalDeadline && (
+                                <span className="block text-[10px] line-through">{lc.originalDeadline}</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setExtendTarget(r);
+                                  setExtendDate(lc.effectiveDeadline || '');
+                                  setExtendNote('');
+                                }}
+                                className="inline-flex items-center gap-1 text-[#B45309] font-semibold hover:underline cursor-pointer"
+                              >
+                                <CalendarPlus className="w-3.5 h-3.5" />
+                                Extend
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingId(r.id);
+                                  setOrgName(r.orgName);
+                                  setTitle(r.title);
+                                  setPostName(r.postName || '');
+                                  setAdvtNo(r.advtNo || '');
+                                  setCategory(r.category);
+                                  setJurisdiction(r.jurisdiction);
+                                  setState(r.state || 'All India');
+                                  setVacancies(r.vacancies ? String(r.vacancies) : '');
+                                  setMinQualification(r.minQualification || 'Graduate');
+                                  setQualificationDetail(r.qualificationDetail || '');
+                                  setMinAge(r.minAge ? String(r.minAge) : '');
+                                  setMaxAge(r.maxAge ? String(r.maxAge) : '');
+                                  setAgeCutoffDate(r.ageCutoffDate || '');
+                                  setSalaryLabel(r.salaryLabel || '');
+                                  setPayLevel(r.payLevel || '');
+                                  setApplicationFee(r.applicationFee || '');
+                                  setDeadline(r.deadline || '');
+                                  setExamDate(r.examDate || '');
+                                  setSelectionProcess(r.selectionProcess || '');
+                                  setOfficialPageUrl(r.officialPageUrl);
+                                  setOfficialPdfUrl(r.officialPdfUrl || '');
+                                  setOfficialApplyUrl(r.officialApplyUrl || '');
+                                  setVerificationStatus(r.verificationStatus);
+                                  setSourceNote(r.sourceNote || '');
+                                }}
+                                className="text-[#7050D8] font-semibold hover:underline cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                              {isSuperAdmin && (
+                                <button
+                                  type="button"
+                                  aria-label={`Delete ${r.title}`}
+                                  onClick={() => setDeleteTarget(r)}
+                                  className="text-[#B91C1C] font-semibold hover:underline cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 inline" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {recruitments.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-[#77718B]">
+                            No recruitment records created in Firestore yet.
                           </td>
-                          <td className="py-3 px-4 font-mono-num text-[#77718B]">{ep.statusCode || '—'}</td>
-                          <td className="py-3 px-4 font-mono-num text-[#77718B]">{ep.latencyMs}ms</td>
-                          <td className="py-3 px-4 text-[#77718B]">
-                            {ep.error ? ep.error : typeof ep.itemCount === 'number' ? `${ep.itemCount} records` : 'OK'}
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'exams' && adminPermissions.manageRecruitments && (
+            <div className="space-y-6">
+              <form onSubmit={handleSaveExamEvent} className="rounded-3xl bg-white border border-[#7050D8]/12 p-6 space-y-4">
+                <h2 className="font-display text-lg font-bold text-[#211B35]">
+                  Publish Exam Date, Admit Card, Answer Key, or Result
+                </h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <input required value={evOrg} onChange={(e) => setEvOrg(e.target.value)} placeholder="Organisation" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input required value={evTitle} onChange={(e) => setEvTitle(e.target.value)} placeholder="Release Title" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs lg:col-span-2" />
+                  <select value={evType} onChange={(e) => setEvType(e.target.value as ExamEventType)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
+                    <option value="exam">Exam Date</option>
+                    <option value="deadline">Application Deadline</option>
+                    <option value="correction">Correction Window</option>
+                    <option value="admit_card">Admit Card</option>
+                    <option value="answer_key">Answer Key</option>
+                    <option value="result">Result / Merit List</option>
+                    <option value="interview">Interview / DV</option>
+                  </select>
+                  <input required type="date" value={evDate} onChange={(e) => setEvDate(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+                  <input required type="url" value={evUrl} onChange={(e) => setEvUrl(e.target.value)} placeholder="Official Link URL" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs sm:col-span-2" />
+                  <button type="submit" className="h-10 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer">
+                    Publish Release
+                  </button>
+                </div>
+                <input value={evInstructions} onChange={(e) => setEvInstructions(e.target.value)} placeholder="Optional instructions for candidates" className="w-full h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
+              </form>
+
+              <div className="rounded-3xl bg-white border border-[#7050D8]/12 divide-y divide-[#7050D8]/10">
+                {events.map((ev) => (
+                  <div key={ev.id} className="p-4 flex items-center justify-between gap-4 text-xs">
+                    <div>
+                      <p className="font-semibold text-[#211B35]">{ev.title}</p>
+                      <p className="text-[#77718B]">{ev.orgName} · {ev.type.replace('_', ' ')}</p>
+                    </div>
+                    <span className="font-mono-num text-[#7050D8] font-semibold">{ev.eventDate}</span>
+                  </div>
+                ))}
+                {events.length === 0 && (
+                  <p className="p-8 text-center text-xs text-[#77718B]">No exam releases published yet.</p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === 'sources' && adminPermissions.manageSources && (
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-[#77718B]">
+                  Live SSRF-safe connectivity checks test official portals without bypassing CAPTCHAs.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleInitDirectory}
+                  disabled={initLoading}
+                  className="px-4 py-2 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60 self-start"
+                >
+                  {initLoading ? 'Syncing…' : 'Sync 30 Official Authorities'}
+                </button>
+              </div>
+              <div className="rounded-3xl bg-white border border-[#7050D8]/12 overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#FAF9FD] text-[#77718B] font-semibold">
+                      <tr>
+                        <th className="py-3 px-4">Authority</th>
+                        <th className="py-3 px-4">Category</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4">Last Note</th>
+                        <th className="py-3 px-4 text-right">Check</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#7050D8]/10">
+                      {sources.map((src) => (
+                        <tr key={src.id}>
+                          <td className="py-3 px-4 font-semibold text-[#211B35]">{src.orgName}</td>
+                          <td className="py-3 px-4 text-[#77718B]">{src.category}</td>
+                          <td className="py-3 px-4 font-semibold capitalize text-[#7050D8]">{src.healthStatus.replace('_', ' ')}</td>
+                          <td className="py-3 px-4 text-[#77718B] max-w-xs truncate">{src.notes || '—'}</td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                            <button
+                              type="button"
+                              onClick={() => handleScanFeedLinks(src)}
+                              disabled={scanningSourceId === src.id}
+                              className="px-3 py-1.5 rounded-lg bg-white border border-[#D9C8FF] hover:bg-[#FAF9FD] text-[#211B35] font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {scanningSourceId === src.id ? 'Scanning…' : 'Scan Links'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCheckSource(src)}
+                              disabled={checkingSourceId === src.id}
+                              className="px-3 py-1.5 rounded-lg bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {checkingSourceId === src.id ? 'Testing…' : 'Test URL'}
+                            </button>
                           </td>
                         </tr>
                       ))}
+                      {sources.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-[#77718B]">
+                            No sources registered in Firestore yet. Click “Sync 30 Official Authorities” above.
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
               </div>
 
-              {syncTelemetry.upstreamScheduler && (
-                <div className="glass-panel rounded-2xl p-5 text-xs space-y-1 text-[#77718B]">
-                  <p className="font-bold text-[#211B35]">Upstream Source-Monitoring Scheduler (/api/health)</p>
-                  <p>
-                    Auto-expiry: <span className="font-semibold text-[#211B35]">{syncTelemetry.upstreamScheduler.autoExpiryEnabled ? 'Enabled' : 'Disabled'}</span>
-                    {' · '}Upstream IST Date: <span className="font-mono-num font-semibold text-[#211B35]">{syncTelemetry.upstreamScheduler.istToday || syncTelemetry.istToday}</span>
-                    {' · '}Official Sources: <span className="font-mono-num font-semibold text-[#211B35]">{syncTelemetry.upstreamScheduler.officialSources ?? syncTelemetry.sourcesSynced}</span>
-                    {syncTelemetry.upstreamScheduler.lastLiveFeedSyncAt && (
-                      <> · Last live feed sync: <span className="font-mono-num text-[#211B35]">{syncTelemetry.upstreamScheduler.lastLiveFeedSyncAt}</span></>
-                    )}
-                  </p>
-                </div>
-              )}
-
-              <div className="elevated-card rounded-3xl divide-y divide-[#7050D8]/10">
-                <div className="px-6 py-4">
-                  <h3 className="font-display text-base font-bold text-[#211B35]">Synchronization Run Logs</h3>
-                </div>
-                {syncTelemetry.logs.map((entry, idx) => (
-                  <div key={`${entry.at}-${idx}`} className="px-6 py-3.5 text-xs space-y-0.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className={`font-semibold ${entry.ok ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
-                        [{entry.trigger}] {entry.summary}
-                      </span>
-                      <span className="font-mono-num text-[#77718B]">{entry.at}</span>
+              {scanResult && (
+                <div className="rounded-3xl bg-[#F3EEFF]/45 border border-[#D9C8FF] p-6 space-y-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <h3 className="font-display text-base font-bold text-[#211B35]">
+                        Scanned Official Links — {scanResult.orgName}
+                      </h3>
+                      <p className="text-xs text-[#77718B] mt-0.5">
+                        HTTP {scanResult.statusCode} · {scanResult.statusText}
+                        {scanResult.pageTitle ? ` · ${scanResult.pageTitle}` : ''}
+                      </p>
                     </div>
-                    {entry.error && <p className="text-[#B91C1C]">{entry.error}</p>}
+                    <button
+                      type="button"
+                      onClick={() => setScanResult(null)}
+                      aria-label="Close scanned links"
+                      className="p-1.5 rounded-lg hover:bg-[#F3EEFF] text-[#77718B] cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
                   </div>
-                ))}
-                {syncTelemetry.logs.length === 0 && (
-                  <p className="px-6 py-6 text-xs text-[#77718B]">No synchronization runs recorded yet.</p>
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="elevated-card rounded-3xl p-8 text-center text-xs text-[#77718B]">
-              Click &ldquo;Sync Now&rdquo; to inspect and pull live telemetry from the upstream GovCareer API.
-            </div>
-          )}
-        </div>
-      )}
-
-      {(tab === 'recruitments' || tab === 'ai_extract') && (
-        <div className="space-y-8">
-          {tab === 'ai_extract' && (
-            <div className="glass-panel rounded-3xl p-6 space-y-4">
-              <h2 className="font-display text-lg font-bold text-[#211B35]">
-                Extract Fields from Official Notice Text
-              </h2>
-              <input
-                type="url"
-                value={rawSourceUrl}
-                onChange={(e) => setRawSourceUrl(e.target.value)}
-                placeholder="Official source URL (https://...)"
-                className="w-full h-10 px-3 rounded-xl bg-white border border-[#7050D8]/15 text-sm text-[#211B35]"
-              />
-              <textarea
-                rows={5}
-                value={rawNotice}
-                onChange={(e) => setRawNotice(e.target.value)}
-                placeholder="Paste official recruitment notification text here…"
-                className="w-full p-3 rounded-xl bg-white border border-[#7050D8]/15 text-sm text-[#211B35]"
-              />
-              <button
-                type="button"
-                onClick={handleExtractAI}
-                disabled={extracting || rawNotice.trim().length < 30}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-              >
-                {extracting && <Loader2 className="w-4 h-4 animate-spin" />}
-                {extracting ? 'Extracting with Gemini…' : 'Extract Structured Fields'}
-              </button>
-              {missingFields.length > 0 && (
-                <p className="text-xs text-[#B45309]">
-                  Missing / unspecified fields to verify manually: {missingFields.join(', ')}
-                </p>
+                  {scanResult.captchaLikely && (
+                    <p className="text-xs font-semibold text-[#B45309]">
+                      This official portal appears to serve challenge or CAPTCHA protection. Automated link extraction may be incomplete — verify directly on the official website.
+                    </p>
+                  )}
+                  {scanResult.discoveredLinks.length > 0 ? (
+                    <ul className="divide-y divide-[#7050D8]/10">
+                      {scanResult.discoveredLinks.map((lnk) => (
+                        <li key={lnk.url} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#211B35] truncate flex items-center gap-1.5">
+                              <Link2 className="w-3.5 h-3.5 text-[#7050D8] shrink-0" />
+                              {lnk.label}
+                              {lnk.isPdf && <span className="text-[10px] text-[#7050D8]">(PDF)</span>}
+                            </p>
+                            <p className="text-[#77718B] truncate">{lnk.url}</p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <a
+                              href={lnk.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[#7050D8] font-semibold hover:underline"
+                            >
+                              Open <ExternalLink className="w-3 h-3" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOrgName(scanResult.orgName);
+                                setOfficialPageUrl(lnk.url);
+                                if (lnk.isPdf) setOfficialPdfUrl(lnk.url);
+                                setRawSourceUrl(lnk.url);
+                                selectTab('recruitments');
+                                setMessage(`Prefilled official ${lnk.isPdf ? 'PDF' : 'page'} URL into recruitment staging form.`);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] font-semibold cursor-pointer"
+                            >
+                              Stage Notice
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-xs text-[#77718B]">
+                      No candidate notification or PDF links were extracted from this page response.
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           )}
-
-          {/* Create / Edit Recruitment Form */}
-          <form onSubmit={handleSaveRecruitment} className="elevated-card rounded-3xl p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-lg font-bold text-[#211B35]">
-                {editingId ? 'Edit Recruitment Record' : 'Publish / Stage Recruitment Notice'}
-              </h2>
-              {editingId && (
-                <button type="button" onClick={resetRecForm} className="text-xs font-semibold text-[#77718B] cursor-pointer">
-                  Cancel edit
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <input required value={orgName} onChange={(e) => setOrgName(e.target.value)} placeholder="Organisation (e.g. UPSC)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Recruitment Title" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs lg:col-span-2" />
-              <input value={advtNo} onChange={(e) => setAdvtNo(e.target.value)} placeholder="Advt / CEN Number" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <select value={category} onChange={(e) => setCategory(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
-                {RECRUITMENT_CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
-              </select>
-              <select value={jurisdiction} onChange={(e) => setJurisdiction(e.target.value as 'central' | 'state')} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
-                <option value="central">Central</option>
-                <option value="state">State / UT</option>
-              </select>
-              <select value={state} onChange={(e) => setState(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
-                {INDIAN_STATES_AND_UTS.map((st) => <option key={st} value={st}>{st}</option>)}
-              </select>
-              <input type="number" min={0} value={vacancies} onChange={(e) => setVacancies(e.target.value)} placeholder="Vacancies count" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <select value={minQualification} onChange={(e) => setMinQualification(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
-                {QUALIFICATIONS.map((q) => <option key={q.value} value={q.value}>{q.value}</option>)}
-              </select>
-              <input type="number" value={minAge} onChange={(e) => setMinAge(e.target.value)} placeholder="Min Age" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input type="number" value={maxAge} onChange={(e) => setMaxAge(e.target.value)} placeholder="Max Age" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input value={ageCutoffDate} onChange={(e) => setAgeCutoffDate(e.target.value)} placeholder="Age Cutoff (YYYY-MM-DD)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input value={payLevel} onChange={(e) => setPayLevel(e.target.value)} placeholder="Pay Level (e.g. Level 7)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input value={salaryLabel} onChange={(e) => setSalaryLabel(e.target.value)} placeholder="Salary detail" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input value={applicationFee} onChange={(e) => setApplicationFee(e.target.value)} placeholder="Application Fee" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input value={deadline} onChange={(e) => setDeadline(e.target.value)} placeholder="Deadline (YYYY-MM-DD)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input required type="url" value={officialPageUrl} onChange={(e) => setOfficialPageUrl(e.target.value)} placeholder="Official Recruitment URL (required)" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs sm:col-span-2" />
-              <input type="url" value={officialPdfUrl} onChange={(e) => setOfficialPdfUrl(e.target.value)} placeholder="Official PDF URL" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <select value={verificationStatus} onChange={(e) => setVerificationStatus(e.target.value as VerificationStatus)} className="h-10 px-3 rounded-xl bg-[#F3EEFF] border border-[#D9C8FF] text-xs font-semibold text-[#7050D8]">
-                <option value="pending_review">Pending Review (Draft)</option>
-                <option value="verified">Verified</option>
-                <option value="published">Published (Public)</option>
-                <option value="closing_soon">Closing Soon</option>
-                <option value="amended">Amended</option>
-                <option value="closed">Closed / Archived</option>
-                <option value="cancelled">Cancelled</option>
-              </select>
-            </div>
-            <input value={selectionProcess} onChange={(e) => setSelectionProcess(e.target.value)} placeholder="Selection process (e.g. CBT + Skill Test + Document Verification)" className="w-full h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-            <input value={sourceNote} onChange={(e) => setSourceNote(e.target.value)} placeholder="Verification notes / source evidence" className="w-full h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-
-            <button type="submit" className="px-6 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer">
-              {editingId ? 'Save Changes' : 'Save Recruitment Record'}
-            </button>
-          </form>
-
-          {/* Table */}
-          <div className="elevated-card rounded-3xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAF9FD] text-[#77718B] font-semibold">
-                  <tr>
-                    <th className="py-3 px-4">Title</th>
-                    <th className="py-3 px-4">Organisation</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4">Deadline</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#7050D8]/10">
-                  {recruitments.map((r) => {
-                    const lc = computeLifecycleState(r);
-                    return (
-                    <tr key={r.id}>
-                      <td className="py-3 px-4 font-semibold text-[#211B35]">{r.title}</td>
-                      <td className="py-3 px-4 text-[#77718B]">{r.orgName}</td>
-                      <td className="py-3 px-4 font-semibold text-[#7050D8]">
-                        {lc.statusLabel}
-                        {lc.computedStatus !== r.verificationStatus && (
-                          <span className="ml-1.5 text-[10px] font-normal text-[#B45309]">
-                            (stored: {r.verificationStatus})
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 font-mono-num text-[#77718B]">
-                        {lc.effectiveDeadline || '—'}
-                        {lc.deadlineExtended && lc.originalDeadline && (
-                          <span className="block text-[10px] line-through">{lc.originalDeadline}</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                        <button
-                          onClick={() => {
-                            setExtendTarget(r);
-                            setExtendDate(lc.effectiveDeadline || '');
-                            setExtendNote('');
-                          }}
-                          className="inline-flex items-center gap-1 text-[#B45309] font-semibold hover:underline cursor-pointer"
-                        >
-                          <CalendarPlus className="w-3.5 h-3.5" />
-                          Extend
-                        </button>
-                        <button
-                          onClick={() => {
-                            setEditingId(r.id);
-                            setOrgName(r.orgName);
-                            setTitle(r.title);
-                            setPostName(r.postName || '');
-                            setAdvtNo(r.advtNo || '');
-                            setCategory(r.category);
-                            setJurisdiction(r.jurisdiction);
-                            setState(r.state || 'All India');
-                            setVacancies(r.vacancies ? String(r.vacancies) : '');
-                            setMinQualification(r.minQualification || 'Graduate');
-                            setQualificationDetail(r.qualificationDetail || '');
-                            setMinAge(r.minAge ? String(r.minAge) : '');
-                            setMaxAge(r.maxAge ? String(r.maxAge) : '');
-                            setAgeCutoffDate(r.ageCutoffDate || '');
-                            setSalaryLabel(r.salaryLabel || '');
-                            setPayLevel(r.payLevel || '');
-                            setApplicationFee(r.applicationFee || '');
-                            setDeadline(r.deadline || '');
-                            setExamDate(r.examDate || '');
-                            setSelectionProcess(r.selectionProcess || '');
-                            setOfficialPageUrl(r.officialPageUrl);
-                            setOfficialPdfUrl(r.officialPdfUrl || '');
-                            setOfficialApplyUrl(r.officialApplyUrl || '');
-                            setVerificationStatus(r.verificationStatus);
-                            setSourceNote(r.sourceNote || '');
-                          }}
-                          className="text-[#7050D8] font-semibold hover:underline cursor-pointer"
-                        >
-                          Edit
-                        </button>
-                        {isSuperAdmin && (
-                          <button
-                            onClick={async () => {
-                              await deleteRecruitmentAdmin(r.id, user.uid, user.email || 'admin');
-                              await loadAll();
-                              await onDataChanged();
-                            }}
-                            className="text-[#B91C1C] font-semibold hover:underline cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 inline" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                  })}
-                  {recruitments.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="py-8 text-center text-[#77718B]">
-                        No recruitment records created yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
         </div>
-      )}
+      </div>
 
-      {tab === 'exams' && (
-        <div className="space-y-6">
-          <form onSubmit={handleSaveExamEvent} className="elevated-card rounded-3xl p-6 space-y-4">
-            <h2 className="font-display text-lg font-bold text-[#211B35]">
-              Publish Exam Date, Admit Card, Answer Key, or Result
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <input required value={evOrg} onChange={(e) => setEvOrg(e.target.value)} placeholder="Organisation" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input required value={evTitle} onChange={(e) => setEvTitle(e.target.value)} placeholder="Release Title" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs lg:col-span-2" />
-              <select value={evType} onChange={(e) => setEvType(e.target.value as ExamEventType)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs">
-                <option value="exam">Exam Date</option>
-                <option value="deadline">Application Deadline</option>
-                <option value="correction">Correction Window</option>
-                <option value="admit_card">Admit Card</option>
-                <option value="answer_key">Answer Key</option>
-                <option value="result">Result / Merit List</option>
-                <option value="interview">Interview / DV</option>
-              </select>
-              <input required type="date" value={evDate} onChange={(e) => setEvDate(e.target.value)} className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-              <input required type="url" value={evUrl} onChange={(e) => setEvUrl(e.target.value)} placeholder="Official Link URL" className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs sm:col-span-2" />
-              <button type="submit" className="h-10 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer">
-                Publish Release
-              </button>
-            </div>
-            <input value={evInstructions} onChange={(e) => setEvInstructions(e.target.value)} placeholder="Optional instructions for candidates" className="w-full h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs" />
-          </form>
-
-          <div className="elevated-card rounded-3xl divide-y divide-[#7050D8]/10">
-            {events.map((ev) => (
-              <div key={ev.id} className="p-4 flex items-center justify-between gap-4 text-xs">
-                <div>
-                  <p className="font-semibold text-[#211B35]">{ev.title}</p>
-                  <p className="text-[#77718B]">{ev.orgName} · {ev.type.replace('_', ' ')}</p>
-                </div>
-                <span className="font-mono-num text-[#7050D8] font-semibold">{ev.eventDate}</span>
-              </div>
-            ))}
-            {events.length === 0 && (
-              <p className="p-8 text-center text-xs text-[#77718B]">No exam releases published yet.</p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {tab === 'sources' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <p className="text-xs text-[#77718B]">Live SSRF-safe connectivity checks test official portals without bypassing CAPTCHAs.</p>
-            <button
-              onClick={handleInitDirectory}
-              disabled={initLoading}
-              className="px-4 py-2 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-            >
-              {initLoading ? 'Syncing…' : 'Sync 30 Official Authorities'}
-            </button>
-          </div>
-          <div className="elevated-card rounded-3xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAF9FD] text-[#77718B] font-semibold">
-                  <tr>
-                    <th className="py-3 px-4">Authority</th>
-                    <th className="py-3 px-4">Category</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4">Last Note</th>
-                    <th className="py-3 px-4 text-right">Check</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#7050D8]/10">
-                  {sources.map((src) => (
-                    <tr key={src.id}>
-                      <td className="py-3 px-4 font-semibold text-[#211B35]">{src.orgName}</td>
-                      <td className="py-3 px-4 text-[#77718B]">{src.category}</td>
-                      <td className="py-3 px-4 font-semibold capitalize text-[#7050D8]">{src.healthStatus.replace('_', ' ')}</td>
-                      <td className="py-3 px-4 text-[#77718B] max-w-xs truncate">{src.notes || '—'}</td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
-                        <button
-                          onClick={() => handleScanFeedLinks(src)}
-                          disabled={scanningSourceId === src.id}
-                          className="px-3 py-1.5 rounded-lg bg-white border border-[#D9C8FF] hover:bg-[#FAF9FD] text-[#211B35] font-semibold cursor-pointer disabled:opacity-50"
-                        >
-                          {scanningSourceId === src.id ? 'Scanning…' : 'Scan Links'}
-                        </button>
-                        <button
-                          onClick={() => handleCheckSource(src)}
-                          disabled={checkingSourceId === src.id}
-                          className="px-3 py-1.5 rounded-lg bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] font-semibold cursor-pointer disabled:opacity-50"
-                        >
-                          {checkingSourceId === src.id ? 'Testing…' : 'Test URL'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                  {sources.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="py-8 text-center text-[#77718B]">
-                        No sources registered in Firestore yet. Click “Sync 30 Official Authorities” above.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {scanResult && (
-            <div className="glass-panel rounded-3xl p-6 space-y-4">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <h3 className="font-display text-base font-bold text-[#211B35]">
-                    Scanned Official Links — {scanResult.orgName}
-                  </h3>
-                  <p className="text-xs text-[#77718B] mt-0.5">
-                    HTTP {scanResult.statusCode} · {scanResult.statusText}
-                    {scanResult.pageTitle ? ` · ${scanResult.pageTitle}` : ''}
-                  </p>
-                </div>
+      {/* Mobile Navigation Drawer */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex bg-[#211B35]/45 backdrop-blur-xs">
+          <div className="w-72 max-w-[85vw] bg-white h-full p-4 overflow-y-auto flex flex-col justify-between shadow-2xl">
+            <div className="space-y-5">
+              <div className="flex items-center justify-between">
+                <span className="font-display text-sm font-bold text-[#211B35]">
+                  {ROLE_LABELS[adminRole]}
+                </span>
                 <button
-                  onClick={() => setScanResult(null)}
-                  aria-label="Close scanned links"
+                  type="button"
+                  onClick={() => setMobileNavOpen(false)}
+                  aria-label="Close console menu"
                   className="p-1.5 rounded-lg hover:bg-[#F3EEFF] text-[#77718B] cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              {scanResult.captchaLikely && (
-                <p className="text-xs font-semibold text-[#B45309]">
-                  This official portal appears to serve challenge or CAPTCHA protection. Automated link extraction may be incomplete — verify directly on the official website.
-                </p>
-              )}
-              {scanResult.discoveredLinks.length > 0 ? (
-                <ul className="divide-y divide-[#7050D8]/10">
-                  {scanResult.discoveredLinks.map((lnk) => (
-                    <li key={lnk.url} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <p className="font-semibold text-[#211B35] truncate flex items-center gap-1.5">
-                          <Link2 className="w-3.5 h-3.5 text-[#7050D8] shrink-0" />
-                          {lnk.label}
-                          {lnk.isPdf && <span className="text-[10px] text-[#7050D8]">(PDF)</span>}
-                        </p>
-                        <p className="text-[#77718B] truncate">{lnk.url}</p>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <a
-                          href={lnk.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-[#7050D8] font-semibold hover:underline"
-                        >
-                          Open <ExternalLink className="w-3 h-3" />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setOrgName(scanResult.orgName);
-                            setOfficialPageUrl(lnk.url);
-                            if (lnk.isPdf) setOfficialPdfUrl(lnk.url);
-                            setRawSourceUrl(lnk.url);
-                            setTab('recruitments');
-                            setMessage(`Prefilled official ${lnk.isPdf ? 'PDF' : 'page'} URL into recruitment staging form.`);
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] font-semibold cursor-pointer"
-                        >
-                          Stage Notice
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-xs text-[#77718B]">
-                  No candidate notification or PDF links were extracted from this page response.
-                </p>
-              )}
+              <p className="text-[11px] text-[#77718B] truncate">{user.email}</p>
+              <nav className="space-y-4">
+                {navGroups.map((group) => {
+                  const visibleItems = group.items.filter((i) => i.visible);
+                  if (visibleItems.length === 0) return null;
+                  return (
+                    <div key={group.label} className="space-y-1">
+                      <p className="px-2 text-[11px] font-semibold text-[#77718B]">{group.label}</p>
+                      {visibleItems.map((item) => {
+                        const Icon = item.icon;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => selectTab(item.id)}
+                            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-left cursor-pointer ${
+                              tab === item.id ? 'bg-[#F3EEFF] text-[#7050D8]' : 'text-[#77718B]'
+                            }`}
+                          >
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{item.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </nav>
             </div>
-          )}
-        </div>
-      )}
-
-      {tab === 'users' && (
-        <div className="elevated-card rounded-3xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-[#FAF9FD] text-[#77718B] font-semibold">
-                <tr>
-                  <th className="py-3 px-4">Name</th>
-                  <th className="py-3 px-4">Email</th>
-                  <th className="py-3 px-4">Role</th>
-                  <th className="py-3 px-4">State</th>
-                  <th className="py-3 px-4">Qualification</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#7050D8]/10">
-                {users.map((u) => (
-                  <tr key={u.uid}>
-                    <td className="py-3 px-4 font-semibold text-[#211B35]">{u.displayName}</td>
-                    <td className="py-3 px-4 text-[#77718B]">{u.email}</td>
-                    <td className="py-3 px-4 capitalize text-[#7050D8] font-semibold">{u.role.replace('_', ' ')}</td>
-                    <td className="py-3 px-4 text-[#77718B]">{u.state || '—'}</td>
-                    <td className="py-3 px-4 text-[#77718B]">{u.highestQualification || '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="mt-6 space-y-1.5 border-t border-[#7050D8]/10 pt-4">
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    onNavigate('home');
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-[#77718B] cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Back to Public Site
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleAdminSignOut()}
+                disabled={signingOut}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer disabled:opacity-60"
+              >
+                {signingOut ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogOut className="w-4 h-4" />}
+                {signingOut ? 'Signing Out…' : 'Sign Out'}
+              </button>
+            </div>
           </div>
+          <div className="flex-1" onClick={() => setMobileNavOpen(false)} />
         </div>
       )}
 
-      {tab === 'audit' && (
-        <div className="elevated-card rounded-3xl divide-y divide-[#7050D8]/10">
-          {logs.map((l) => (
-            <div key={l.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <div>
-                <p className="font-semibold text-[#211B35]">{l.action} — {l.summary}</p>
-                <p className="text-[#77718B]">{l.actorEmail} · {l.targetCollection}/{l.targetId}</p>
-              </div>
-            </div>
-          ))}
-          {logs.length === 0 && (
-            <p className="p-8 text-center text-xs text-[#77718B]">No admin audit entries recorded yet.</p>
-          )}
-        </div>
-      )}
+      {/* Extend Deadline Modal */}
       {extendTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#211B35]/45 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#211B35]/45 backdrop-blur-xs p-4">
           <form
             onSubmit={handleConfirmExtendDeadline}
             className="w-full max-w-md bg-white rounded-3xl p-6 shadow-2xl border border-[#D9C8FF] space-y-4"
@@ -1373,6 +2007,35 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onDataChange
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Delete Recruitment Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#211B35]/45 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl p-6 shadow-2xl border border-[#D9C8FF] space-y-4">
+            <h3 className="font-display text-lg font-bold text-[#211B35]">Delete Recruitment Record</h3>
+            <p className="text-xs text-[#77718B] leading-relaxed">
+              Permanently remove <span className="font-semibold text-[#211B35]">{deleteTarget.title}</span> from Firestore? For closed recruitments, prefer archiving via the IST Expiry Sweep instead.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 rounded-xl bg-[#FAF9FD] text-[#77718B] text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDeleteRecruitment}
+                className="px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {deleting ? 'Deleting…' : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

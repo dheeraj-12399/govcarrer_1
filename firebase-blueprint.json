@@ -23,6 +23,18 @@
         "preferredCategories": { "type": "array" },
         "notifyEmail": { "type": "boolean" },
         "notifyInApp": { "type": "boolean" },
+        "authProvider": { "type": "string", "enum": ["google.com", "password", "other"] },
+        "emailVerified": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "suspensionReason": { "type": "string", "maxLength": 400 },
+        "suspendedAt": { "type": "string", "maxLength": 40 },
+        "suspendedBy": { "type": "string", "maxLength": 180 },
+        "lastLoginAt": { "type": "string", "maxLength": 40 },
+        "lastActivityAt": { "type": "string", "maxLength": 40 },
+        "creationSource": { "type": "string", "maxLength": 60 },
+        "profileCompletion": { "type": "number" },
+        "savedJobCount": { "type": "number" },
+        "applicationCount": { "type": "number" },
         "createdAt": { "type": "object" },
         "updatedAt": { "type": "object" }
       },
@@ -252,9 +264,68 @@
         "targetCollection": { "type": "string", "maxLength": 80 },
         "targetId": { "type": "string", "maxLength": 128 },
         "summary": { "type": "string", "maxLength": 400 },
+        "actorRole": { "type": "string", "maxLength": 40 },
+        "result": { "type": "string", "enum": ["success", "denied", "failed"] },
+        "reason": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "object" }
       },
       "required": ["id", "actorUid", "actorEmail", "action", "targetCollection", "targetId", "summary", "createdAt"]
+    },
+    "SecurityEvent": {
+      "title": "SecurityEvent",
+      "description": "Immutable authentication and security telemetry event.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 180 },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "login_success",
+            "login_failed",
+            "logout",
+            "session_created",
+            "session_expired",
+            "email_verified",
+            "password_reset_requested",
+            "suspicious_activity",
+            "rate_limit_violation",
+            "admin_access_denied",
+            "account_suspended",
+            "account_reactivated",
+            "role_changed"
+          ]
+        },
+        "authProvider": { "type": "string", "maxLength": 40 },
+        "browserFamily": { "type": "string", "maxLength": 40 },
+        "os": { "type": "string", "maxLength": 40 },
+        "deviceCategory": { "type": "string", "maxLength": 20 },
+        "approxRegion": { "type": "string", "maxLength": 80 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "eventType", "summary", "createdAt"]
+    },
+    "ReportedIssue": {
+      "title": "ReportedIssue",
+      "description": "User-reported issue reviewed by administrators and moderators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterUid": { "type": "string", "maxLength": 128 },
+        "reporterEmail": { "type": "string", "maxLength": 180 },
+        "category": { "type": "string", "enum": ["bug", "recruitment_error", "account", "security", "other"] },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 1200 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["open", "reviewing", "resolved", "dismissed"] },
+        "adminNotes": { "type": "string", "maxLength": 600 },
+        "resolvedBy": { "type": "string", "maxLength": 180 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "reporterUid", "reporterEmail", "category", "subject", "description", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -301,6 +372,14 @@
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Immutable administrative audit logs."
+    },
+    "/securityEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/SecurityEvent" },
+      "description": "Immutable login and security monitoring telemetry events."
+    },
+    "/reportedIssues/{issueId}": {
+      "schema": { "$ref": "#/entities/ReportedIssue" },
+      "description": "Candidate-reported platform or recruitment issues for admin/moderator review."
     }
   }
 }

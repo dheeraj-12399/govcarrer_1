@@ -65,11 +65,21 @@ export const CandidateWorkspacePage: React.FC<CandidateWorkspacePageProps> = ({
   onOpenRecruitment,
   onNavigate,
 }) => {
-  const { user, profile, updateProfile, signOut } = useAuth();
+  const {
+    user,
+    profile,
+    updateProfile,
+    signOut,
+    signingOut,
+    signOutError,
+    resendVerificationEmail,
+    refreshProfile,
+  } = useAuth();
   const [tab, setTab] = useState(initialTab);
   const [apps, setApps] = useState<ApplicationItem[]>([]);
   const [attempts, setAttempts] = useState<PrepAttempt[]>([]);
   const [loading, setLoading] = useState(false);
+  const [verifyNotice, setVerifyNotice] = useState('');
 
   // Add manual tracker form
   const [newTitle, setNewTitle] = useState('');
@@ -194,16 +204,67 @@ export const CandidateWorkspacePage: React.FC<CandidateWorkspacePageProps> = ({
           <p className="text-xs text-[#77718B] mt-1">{profile?.email}</p>
         </div>
         <button
+          type="button"
+          disabled={signingOut}
           onClick={async () => {
-            await signOut();
-            onNavigate('home');
+            const ok = await signOut();
+            if (ok) {
+              setApps([]);
+              setAttempts([]);
+              onNavigate('auth');
+            }
           }}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-[#D9C8FF] text-xs font-semibold text-[#77718B] hover:text-[#211B35] self-start cursor-pointer"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-[#D9C8FF] text-xs font-semibold text-[#77718B] hover:text-[#B91C1C] hover:border-[#FECACA] hover:bg-[#FEF2F2] self-start cursor-pointer disabled:opacity-60"
         >
           <LogOut className="w-4 h-4" />
-          Sign Out
+          {signingOut ? 'Signing Out…' : 'Sign Out'}
         </button>
       </div>
+
+      {signOutError && (
+        <div className="mb-6 rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 text-xs font-semibold text-[#B91C1C]">
+          {signOutError}
+        </div>
+      )}
+
+      {!user.emailVerified && (
+        <div className="mb-6 rounded-2xl bg-[#FFFBEB] border border-[#FDE68A] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#92400E]">
+          <span>
+            Your email address is not yet verified. Verify your email to enable full cloud-sync and protected workspace features.
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await resendVerificationEmail();
+                  setVerifyNotice('Verification email sent. Check your inbox.');
+                } catch {
+                  setVerifyNotice('Could not send verification email right now.');
+                }
+              }}
+              className="px-3 py-1.5 rounded-lg bg-white border border-[#FCD34D] font-semibold cursor-pointer"
+            >
+              Resend Email
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await refreshProfile();
+                setVerifyNotice('Checked latest verification status.');
+              }}
+              className="px-3 py-1.5 rounded-lg bg-[#92400E] text-white font-semibold cursor-pointer"
+            >
+              I Verified
+            </button>
+          </div>
+        </div>
+      )}
+      {verifyNotice && (
+        <div className="mb-6 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-4 py-2.5 text-xs font-semibold text-[#15803D]">
+          {verifyNotice}
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-[#F3EEFF] w-fit mb-8">

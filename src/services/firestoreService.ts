@@ -282,11 +282,12 @@ export async function logAdminAction(
   action: string,
   targetCollection: string,
   targetId: string,
-  summary: string
+  summary: string,
+  extra?: { actorRole?: string; result?: 'success' | 'denied' | 'failed'; reason?: string }
 ): Promise<void> {
   const id = `log-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
   try {
-    await setDoc(doc(db, 'auditLogs', id), {
+    const payload: Record<string, unknown> = {
       id,
       actorUid,
       actorEmail: actorEmail.slice(0, 180),
@@ -294,8 +295,12 @@ export async function logAdminAction(
       targetCollection: targetCollection.slice(0, 80),
       targetId: targetId.slice(0, 128),
       summary: summary.slice(0, 400),
+      result: extra?.result || 'success',
       createdAt: serverTimestamp(),
-    });
+    };
+    if (extra?.actorRole) payload.actorRole = extra.actorRole.slice(0, 40);
+    if (extra?.reason) payload.reason = extra.reason.slice(0, 400);
+    await setDoc(doc(db, 'auditLogs', id), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `auditLogs/${id}`);
   }

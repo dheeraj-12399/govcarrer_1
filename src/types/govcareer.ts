@@ -68,8 +68,20 @@ export interface UserProfile {
   preferredCategories?: string[];
   notifyEmail?: boolean;
   notifyInApp?: boolean;
-  createdAt?: Timestamp | Date;
-  updatedAt?: Timestamp | Date;
+  authProvider?: 'google.com' | 'password' | 'other';
+  emailVerified?: boolean;
+  accountStatus?: 'active' | 'suspended';
+  suspensionReason?: string;
+  suspendedAt?: string;
+  suspendedBy?: string;
+  lastLoginAt?: Timestamp | Date | string;
+  lastActivityAt?: Timestamp | Date | string;
+  creationSource?: string;
+  profileCompletion?: number;
+  savedJobCount?: number;
+  applicationCount?: number;
+  createdAt?: Timestamp | Date | string;
+  updatedAt?: Timestamp | Date | string;
 }
 
 export interface Organisation {
@@ -301,11 +313,103 @@ export interface AuditLog {
   id: string;
   actorUid: string;
   actorEmail: string;
+  actorRole?: UserRole | string;
   action: string;
   targetCollection: string;
   targetId: string;
   summary: string;
-  createdAt?: Timestamp | Date;
+  result?: 'success' | 'denied' | 'failed';
+  reason?: string;
+  createdAt?: Timestamp | Date | string;
+}
+
+export type SecurityEventType =
+  | 'login_success'
+  | 'login_failed'
+  | 'logout'
+  | 'session_created'
+  | 'session_expired'
+  | 'email_verified'
+  | 'password_reset_requested'
+  | 'suspicious_activity'
+  | 'rate_limit_violation'
+  | 'admin_access_denied'
+  | 'account_suspended'
+  | 'account_reactivated'
+  | 'role_changed';
+
+export interface SecurityEvent {
+  id: string;
+  userId?: string;
+  userEmail?: string;
+  eventType: SecurityEventType;
+  authProvider?: string;
+  browserFamily?: string;
+  os?: string;
+  deviceCategory?: string;
+  approxRegion?: string;
+  summary: string;
+  createdAt?: Timestamp | Date | string;
+}
+
+export interface ReportedIssue {
+  id: string;
+  reporterUid: string;
+  reporterEmail: string;
+  category: 'bug' | 'recruitment_error' | 'account' | 'security' | 'other';
+  subject: string;
+  description: string;
+  targetId?: string;
+  status: 'open' | 'reviewing' | 'resolved' | 'dismissed';
+  adminNotes?: string;
+  resolvedBy?: string;
+  createdAt?: Timestamp | Date | string;
+  updatedAt?: Timestamp | Date | string;
+}
+
+export interface AdminUserRecord extends UserProfile {
+  savedJobCount: number;
+  applicationCount: number;
+  profileCompletion: number;
+  authProvider: 'google.com' | 'password' | 'other';
+  accountStatus: 'active' | 'suspended';
+  emailVerified: boolean;
+  isAllowlistedSuperAdmin: boolean;
+}
+
+export interface AdminDashboardMetrics {
+  totalUsers: number;
+  activeUsers: number;
+  newToday: number;
+  newThisWeek: number;
+  newThisMonth: number;
+  verifiedEmailUsers: number;
+  googleUsers: number;
+  passwordUsers: number;
+  activeSessions: number | null;
+  failedLoginAttempts: number;
+  suspendedAccounts: number;
+  totalRecruitments: number;
+  activeRecruitments: number;
+  expiredRecruitments: number;
+  pendingVerification: number;
+  successfulSyncs: number;
+  failedSyncs: number;
+  rateLimitViolations: number;
+  deniedAdminAttempts: number;
+  registrationSeries: Array<{ date: string; count: number }>;
+  loginActivitySeries: Array<{ date: string; success: number; failed: number }>;
+  roleBreakdown: Array<{ role: string; label: string; count: number }>;
+  generatedAt: string;
+}
+
+export interface AdminUserDetail {
+  user: AdminUserRecord;
+  savedJobs: SavedJob[];
+  applications: ApplicationItem[];
+  prepAttemptsCount: number;
+  notificationsCount: number;
+  securityEvents: SecurityEvent[];
 }
 
 export type AppView =

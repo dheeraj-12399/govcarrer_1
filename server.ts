@@ -20,6 +20,19 @@ import {
   runUpstreamSync,
   startUpstreamScheduler,
 } from './server/upstreamSync.ts';
+import {
+  isSuperAdminEmail,
+  normalizeEmail,
+  parseUserAgentSummary,
+} from './src/lib/adminConfig.ts';
+import {
+  getFirestoreDocRest,
+  recordServerSecurityEvent,
+  registerAdminRoutes,
+  trackVerifiedSession,
+  type VerifiedAdminContext,
+} from './server/adminApi.ts';
+import type { UserRole } from './src/types/govcareer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,10 +61,9 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-const BOOTSTRAPPED_ADMIN_EMAIL = 'dheerajchukka886@gmail.com';
 const FIREBASE_CONFIG = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8')
-) as { projectId: string; firestoreDatabaseId?: string };
+) as { projectId: string; firestoreDatabaseId?: string; apiKey?: string };
 
 let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 
@@ -82,10 +94,16 @@ async function verifyFirebaseAdmin(
   res: express.Response,
   next: express.NextFunction
 ): Promise<void> {
+  const ua = parseUserAgentSummary(req.headers['user-agent']);
   try {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token) {
+      recordServerSecurityEvent({
+        eventType: 'admin_access_denied',
+        ...ua,
+        summary: `Unauthenticated access attempt to ${req.method} ${req.originalUrl}`,
+      });
       res.status(401).json({ error: 'Administrator sign-in required.' });
       return;
     }
@@ -99,10 +117,12 @@ async function verifyFirebaseAdmin(
       aud?: string;
       iss?: string;
       exp?: number;
+      iat?: number;
       sub?: string;
       user_id?: string;
       email?: string;
       email_verified?: boolean;
+      firebase?: { sign_in_provider?: string };
     };
     if (header.alg !== 'RS256' || !header.kid) {
       res.status(401).json({ error: 'Unsupported token algorithm.' });
@@ -126,28 +146,85 @@ async function verifyFirebaseAdmin(
       payload.exp < nowSec ||
       !payload.email_verified
     ) {
-      res.status(401).json({ error: 'Expired or invalid authentication token.' });
+      recordServerSecurityEvent({
+        userEmail: payload.email ? normalizeEmail(payload.email) : undefined,
+        eventType: 'admin_access_denied',
+        ...ua,
+        summary: `Rejected invalid/expired/unverified token on ${req.method} ${req.originalUrl}`,
+      });
+      res.status(401).json({ error: 'Expired, invalid, or unverified authentication token.' });
       return;
     }
 
-    const email = (payload.email || '').toLowerCase();
-    if (email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+    const email = normalizeEmail(payload.email);
+    const uid = payload.user_id || payload.sub || '';
+    const providerRaw = payload.firebase?.sign_in_provider || 'google.com';
+    const authProvider: 'google.com' | 'password' | 'other' =
+      providerRaw === 'password' ? 'password' : providerRaw === 'google.com' ? 'google.com' : 'other';
+    const databaseId = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
+
+    // Track verified active session digest (zero raw token stored)
+    if (uid) {
+      trackVerifiedSession(uid, email, payload.iat, authProvider);
+    }
+
+    // Exact two-account Super Administrator check (NO domain matching!)
+    if (isSuperAdminEmail(email, payload.email_verified)) {
+      (req as express.Request & { adminAuth: VerifiedAdminContext }).adminAuth = {
+        uid,
+        email,
+        role: 'super_admin',
+        isSuperAdmin: true,
+        emailVerified: true,
+        authProvider,
+        token,
+      };
       next();
       return;
     }
 
-    const uid = payload.user_id || payload.sub || '';
-    if (uid && FIREBASE_CONFIG.firestoreDatabaseId) {
-      const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/${FIREBASE_CONFIG.firestoreDatabaseId}/documents/admins/${encodeURIComponent(uid)}`;
-      const adminCheck = await fetch(adminDocUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (adminCheck.ok) {
+    // Check whether caller account has been suspended
+    if (uid) {
+      const userDoc = await getFirestoreDocRest(FIREBASE_CONFIG.projectId, databaseId, token, `users/${encodeURIComponent(uid)}`).catch(() => null);
+      if (userDoc && userDoc.accountStatus === 'suspended') {
+        recordServerSecurityEvent({
+          userId: uid,
+          userEmail: email,
+          eventType: 'admin_access_denied',
+          authProvider,
+          ...ua,
+          summary: `Suspended account denied access to ${req.method} ${req.originalUrl}`,
+        });
+        res.status(403).json({ error: 'This account is suspended.' });
+        return;
+      }
+
+      // Check trusted /admins/{uid} doc for lower administrative roles ONLY (never super_admin outside allowlist)
+      const adminDoc = await getFirestoreDocRest(FIREBASE_CONFIG.projectId, databaseId, token, `admins/${encodeURIComponent(uid)}`).catch(() => null);
+      const rawRole = String(adminDoc?.role || '');
+      if (adminDoc && ['admin', 'verifier', 'moderator'].includes(rawRole)) {
+        (req as express.Request & { adminAuth: VerifiedAdminContext }).adminAuth = {
+          uid,
+          email,
+          role: rawRole as UserRole,
+          isSuperAdmin: false,
+          emailVerified: true,
+          authProvider,
+          token,
+        };
         next();
         return;
       }
     }
 
+    recordServerSecurityEvent({
+      userId: uid || undefined,
+      userEmail: email || undefined,
+      eventType: 'admin_access_denied',
+      authProvider,
+      ...ua,
+      summary: `Non-admin account denied access to ${req.method} ${req.originalUrl}`,
+    });
     res.status(403).json({ error: 'Administrator privileges required.' });
   } catch (err) {
     console.error('Admin token verification error:', err);
@@ -340,12 +417,22 @@ app.post('/api/upstream/sync/now', verifyFirebaseAdmin, async (_req, res) => {
   }
 });
 
+// Register complete Super Admin Console backend APIs
+registerAdminRoutes(app, {
+  projectId: FIREBASE_CONFIG.projectId,
+  databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
+  apiKey: FIREBASE_CONFIG.apiKey || '',
+  getSyncStatus,
+  getSyncedOpportunities,
+  requireAdmin: verifyFirebaseAdmin,
+});
+
 // Safe official source connectivity check (Admin tool)
 const SourceCheckSchema = z.object({
   url: z.string().url().max(500),
 });
 
-app.post('/api/sources/check', async (req, res) => {
+app.post('/api/sources/check', verifyFirebaseAdmin, async (req, res) => {
   const parsed = SourceCheckSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid source URL.' });
@@ -383,7 +470,7 @@ app.post('/api/sources/check', async (req, res) => {
 });
 
 // Inspect an official portal page and extract real candidate notification/PDF links for human review
-app.post('/api/sources/inspect-feed', async (req, res) => {
+app.post('/api/sources/inspect-feed', verifyFirebaseAdmin, async (req, res) => {
   const parsed = SourceCheckSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid official source URL.' });
@@ -503,7 +590,7 @@ const LifecycleEvalSchema = z.object({
   referenceDateIST: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 });
 
-app.post('/api/lifecycle/evaluate', (req, res) => {
+app.post('/api/lifecycle/evaluate', verifyFirebaseAdmin, (req, res) => {
   const parsed = LifecycleEvalSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid recruitment lifecycle evaluation payload.' });
@@ -644,7 +731,7 @@ const ExtractNoticeSchema = z.object({
   sourceUrl: z.string().max(500).optional().default(''),
 });
 
-app.post('/api/ai/extract-notice', async (req, res) => {
+app.post('/api/ai/extract-notice', verifyFirebaseAdmin, async (req, res) => {
   const parsed = ExtractNoticeSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Paste at least 30 characters of official recruitment notice text.' });
