@@ -1,0 +1,306 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Candidate profile, voluntary eligibility attributes, and preferences stored privately per user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["candidate", "moderator", "verifier", "admin", "super_admin"] },
+        "dob": { "type": "string", "maxLength": 20 },
+        "nationality": { "type": "string", "maxLength": 60 },
+        "state": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "enum": ["UR", "OBC", "SC", "ST", "EWS", "PwBD", ""] },
+        "highestQualification": { "type": "string", "maxLength": 80 },
+        "stream": { "type": "string", "maxLength": 80 },
+        "marksPercent": { "type": "number" },
+        "experienceYears": { "type": "number" },
+        "skills": { "type": "array" },
+        "preferredLocations": { "type": "array" },
+        "preferredCategories": { "type": "array" },
+        "notifyEmail": { "type": "boolean" },
+        "notifyInApp": { "type": "boolean" },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted RBAC record controlling admin console privileges.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "role": { "type": "string", "enum": ["moderator", "verifier", "admin", "super_admin"] },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["uid", "email", "role", "createdAt", "updatedAt"]
+    },
+    "Organisation": {
+      "title": "Organisation",
+      "description": "Canonical Indian government recruitment authority or institution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "shortName": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "category": { "type": "string", "maxLength": 60 },
+        "jurisdiction": { "type": "string", "enum": ["central", "state"] },
+        "state": { "type": "string", "maxLength": 80 },
+        "officialUrl": { "type": "string", "maxLength": 400 },
+        "recruitmentUrl": { "type": "string", "maxLength": 400 },
+        "description": { "type": "string", "maxLength": 600 },
+        "monitoringStatus": { "type": "string", "enum": ["manual_verification", "ready_to_check", "active", "unavailable"] },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "name", "shortName", "category", "jurisdiction", "officialUrl", "recruitmentUrl", "monitoringStatus", "createdAt", "updatedAt"]
+    },
+    "OfficialSource": {
+      "title": "OfficialSource",
+      "description": "Registered official recruitment source URL and monitoring metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "maxLength": 128 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "department": { "type": "string", "maxLength": 120 },
+        "officialUrl": { "type": "string", "maxLength": 400 },
+        "recruitmentUrl": { "type": "string", "maxLength": 400 },
+        "category": { "type": "string", "maxLength": 60 },
+        "jurisdiction": { "type": "string", "enum": ["central", "state"] },
+        "state": { "type": "string", "maxLength": 80 },
+        "method": { "type": "string", "enum": ["manual", "public_html", "rss", "official_api", "pdf_link"] },
+        "frequency": { "type": "string", "maxLength": 40 },
+        "healthStatus": { "type": "string", "enum": ["healthy", "pending", "manual_only", "degraded", "unavailable"] },
+        "failureCount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "orgId", "orgName", "officialUrl", "recruitmentUrl", "category", "jurisdiction", "method", "healthStatus", "createdAt", "updatedAt"]
+    },
+    "Recruitment": {
+      "title": "Recruitment",
+      "description": "Verified or pending recruitment notification with eligibility metadata and source link.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgId": { "type": "string", "maxLength": 128 },
+        "orgName": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "postName": { "type": "string", "maxLength": 160 },
+        "advtNo": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 60 },
+        "jurisdiction": { "type": "string", "enum": ["central", "state"] },
+        "state": { "type": "string", "maxLength": 80 },
+        "vacancies": { "type": "number" },
+        "minQualification": { "type": "string", "maxLength": 80 },
+        "qualificationDetail": { "type": "string", "maxLength": 400 },
+        "streams": { "type": "array" },
+        "minMarksPercent": { "type": "number" },
+        "minAge": { "type": "number" },
+        "maxAge": { "type": "number" },
+        "ageCutoffDate": { "type": "string", "maxLength": 30 },
+        "ageRelaxationNote": { "type": "string", "maxLength": 300 },
+        "experienceYears": { "type": "number" },
+        "salaryLabel": { "type": "string", "maxLength": 160 },
+        "payLevel": { "type": "string", "maxLength": 40 },
+        "applicationFee": { "type": "string", "maxLength": 160 },
+        "startDate": { "type": "string", "maxLength": 30 },
+        "deadline": { "type": "string", "maxLength": 30 },
+        "originalDeadline": { "type": "string", "maxLength": 30 },
+        "effectiveDeadline": { "type": "string", "maxLength": 30 },
+        "deadlineExtended": { "type": "boolean" },
+        "publicationDate": { "type": "string", "maxLength": 30 },
+        "lastVerifiedAt": { "type": "string", "maxLength": 40 },
+        "sourceStatus": { "type": "string", "enum": ["verified", "monitoring", "manual_only", "unavailable"] },
+        "amendmentNote": { "type": "string", "maxLength": 400 },
+        "amendmentHistory": { "type": "array" },
+        "archivedAt": { "type": "string", "maxLength": 40 },
+        "examDate": { "type": "string", "maxLength": 80 },
+        "selectionProcess": { "type": "string", "maxLength": 400 },
+        "officialPdfUrl": { "type": "string", "maxLength": 500 },
+        "officialPageUrl": { "type": "string", "maxLength": 500 },
+        "officialApplyUrl": { "type": "string", "maxLength": 500 },
+        "verificationStatus": { "type": "string", "enum": ["pending_review", "verified", "published", "amended", "closing_soon", "closed", "expired", "cancelled"] },
+        "sourceNote": { "type": "string", "maxLength": 500 },
+        "sourceName": { "type": "string", "maxLength": 160 },
+        "sourceUrl": { "type": "string", "maxLength": 500 },
+        "summary": { "type": "string", "maxLength": 1500 },
+        "department": { "type": "string", "maxLength": 120 },
+        "sector": { "type": "string", "maxLength": 40 },
+        "subCategory": { "type": "string", "maxLength": 80 },
+        "vacanciesText": { "type": "string", "maxLength": 80 },
+        "locationText": { "type": "string", "maxLength": 120 },
+        "workMode": { "type": "string", "maxLength": 40 },
+        "checksum": { "type": "string", "maxLength": 80 },
+        "isVerified": { "type": "boolean" },
+        "upstreamOrigin": { "type": "boolean" },
+        "upstreamUpdatedAt": { "type": "string", "maxLength": 40 },
+        "extractedByAI": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "orgName", "title", "category", "jurisdiction", "verificationStatus", "officialPageUrl", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ExamEvent": {
+      "title": "ExamEvent",
+      "description": "Exam calendar schedule, admit card, answer key, or result publication.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "type": { "type": "string", "enum": ["exam", "deadline", "correction", "admit_card", "answer_key", "result", "interview"] },
+        "category": { "type": "string", "maxLength": 60 },
+        "state": { "type": "string", "maxLength": 80 },
+        "eventDate": { "type": "string", "maxLength": 30 },
+        "officialUrl": { "type": "string", "maxLength": 500 },
+        "instructions": { "type": "string", "maxLength": 600 },
+        "verificationStatus": { "type": "string", "enum": ["pending_review", "verified", "published"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "orgName", "title", "type", "eventDate", "officialUrl", "verificationStatus", "createdBy", "createdAt", "updatedAt"]
+    },
+    "SavedJob": {
+      "title": "SavedJob",
+      "description": "Saved recruitment opportunity in a candidate's personal collection.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "recId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 60 },
+        "deadline": { "type": "string", "maxLength": 40 },
+        "collectionName": { "type": "string", "maxLength": 60 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["userId", "recId", "title", "orgName", "createdAt"]
+    },
+    "ApplicationItem": {
+      "title": "ApplicationItem",
+      "description": "Candidate-confirmed application tracker item.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "recId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["interested", "planning", "applied", "correction", "admit_card", "exam_done", "result_awaited", "shortlisted", "selected", "not_selected"] },
+        "deadline": { "type": "string", "maxLength": 40 },
+        "reminderDate": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "userId", "title", "orgName", "status", "createdAt", "updatedAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "In-app candidate alert.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 160 },
+        "body": { "type": "string", "maxLength": 500 },
+        "type": { "type": "string", "maxLength": 40 },
+        "linkRecId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "userId", "title", "body", "type", "isRead", "createdAt"]
+    },
+    "PrepAttempt": {
+      "title": "PrepAttempt",
+      "description": "Candidate exam preparation practice quiz result.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 80 },
+        "totalQuestions": { "type": "number" },
+        "correctAnswers": { "type": "number" },
+        "scorePercent": { "type": "number" },
+        "isAIGenerated": { "type": "boolean" },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "userId", "subject", "totalQuestions", "correctAnswers", "scorePercent", "isAIGenerated", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable admin action audit record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 180 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetCollection": { "type": "string", "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "actorUid", "actorEmail", "action", "targetCollection", "targetId", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private candidate profile documents containing PII and eligibility attributes."
+    },
+    "/users/{userId}/savedJobs/{recId}": {
+      "schema": { "$ref": "#/entities/SavedJob" },
+      "description": "Per-user saved recruitment notifications."
+    },
+    "/users/{userId}/applications/{appId}": {
+      "schema": { "$ref": "#/entities/ApplicationItem" },
+      "description": "Per-user application tracker entries."
+    },
+    "/users/{userId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Per-user in-app notifications."
+    },
+    "/users/{userId}/prepAttempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/PrepAttempt" },
+      "description": "Per-user practice quiz attempt scores."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorised administrator role documents."
+    },
+    "/organisations/{orgId}": {
+      "schema": { "$ref": "#/entities/Organisation" },
+      "description": "Public directory of official Indian recruitment authorities."
+    },
+    "/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/OfficialSource" },
+      "description": "Publicly transparent official source registry and monitoring status."
+    },
+    "/recruitments/{recId}": {
+      "schema": { "$ref": "#/entities/Recruitment" },
+      "description": "Recruitment notifications; unverified drafts are visible only to admins."
+    },
+    "/examEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/ExamEvent" },
+      "description": "Exam calendar events, admit cards, answer keys, and results."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable administrative audit logs."
+    }
+  }
+}

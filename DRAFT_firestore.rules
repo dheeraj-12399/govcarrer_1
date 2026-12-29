@@ -1,0 +1,524 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Core Identity & Validation Primitives
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'dheerajchukka886@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin'
+      );
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isOptionalStringList(data, field, maxItems) {
+      return !(field in data) || (
+        data[field] is list
+        && data[field].size() <= maxItems
+        && (data[field].size() == 0 || data[field][0] is string)
+      );
+    }
+
+    // ===============================================================
+    // Entity Validation Blueprints
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return data.uid is string
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['candidate', 'moderator', 'verifier', 'admin', 'super_admin']
+        && isOptionalString(data, 'photoURL', 500)
+        && isOptionalString(data, 'dob', 20)
+        && isOptionalString(data, 'nationality', 60)
+        && isOptionalString(data, 'state', 80)
+        && (!( 'category' in data) || data.category in ['UR', 'OBC', 'SC', 'ST', 'EWS', 'PwBD', ''])
+        && isOptionalString(data, 'highestQualification', 80)
+        && isOptionalString(data, 'stream', 80)
+        && isOptionalNumber(data, 'marksPercent', 0, 100)
+        && isOptionalNumber(data, 'experienceYears', 0, 60)
+        && isOptionalStringList(data, 'skills', 25)
+        && isOptionalStringList(data, 'preferredLocations', 15)
+        && isOptionalStringList(data, 'preferredCategories', 15)
+        && isOptionalBool(data, 'notifyEmail')
+        && isOptionalBool(data, 'notifyInApp')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.uid is string && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && data.role in ['moderator', 'verifier', 'admin', 'super_admin']
+        && isOptionalString(data, 'grantedBy', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrganisation(data) {
+      return data.id is string && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.shortName is string && data.shortName.size() >= 1 && data.shortName.size() <= 40
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 60
+        && data.jurisdiction in ['central', 'state']
+        && isOptionalString(data, 'state', 80)
+        && data.officialUrl is string && data.officialUrl.size() <= 400
+        && data.recruitmentUrl is string && data.recruitmentUrl.size() <= 400
+        && isOptionalString(data, 'description', 600)
+        && data.monitoringStatus in ['manual_verification', 'ready_to_check', 'active', 'unavailable']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSource(data) {
+      return data.id is string && isValidId(data.id)
+        && data.orgId is string && isValidId(data.orgId)
+        && data.orgName is string && data.orgName.size() >= 2 && data.orgName.size() <= 160
+        && isOptionalString(data, 'department', 120)
+        && data.officialUrl is string && data.officialUrl.size() <= 400
+        && data.recruitmentUrl is string && data.recruitmentUrl.size() <= 400
+        && data.category is string && data.category.size() <= 60
+        && data.jurisdiction in ['central', 'state']
+        && isOptionalString(data, 'state', 80)
+        && data.method in ['manual', 'public_html', 'rss', 'official_api', 'pdf_link']
+        && isOptionalString(data, 'frequency', 40)
+        && data.healthStatus in ['healthy', 'pending', 'manual_only', 'degraded', 'unavailable']
+        && isOptionalNumber(data, 'failureCount', 0, 10000)
+        && isOptionalString(data, 'notes', 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecruitment(data) {
+      return data.id is string && isValidId(data.id)
+        && data.orgName is string && data.orgName.size() >= 2 && data.orgName.size() <= 160
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 200
+        && isOptionalString(data, 'orgId', 128)
+        && isOptionalString(data, 'postName', 160)
+        && isOptionalString(data, 'advtNo', 100)
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 60
+        && data.jurisdiction in ['central', 'state']
+        && isOptionalString(data, 'state', 80)
+        && isOptionalNumber(data, 'vacancies', 0, 500000)
+        && isOptionalString(data, 'minQualification', 80)
+        && isOptionalString(data, 'qualificationDetail', 400)
+        && isOptionalStringList(data, 'streams', 15)
+        && isOptionalNumber(data, 'minMarksPercent', 0, 100)
+        && isOptionalNumber(data, 'minAge', 14, 70)
+        && isOptionalNumber(data, 'maxAge', 14, 75)
+        && isOptionalString(data, 'ageCutoffDate', 30)
+        && isOptionalString(data, 'ageRelaxationNote', 300)
+        && isOptionalNumber(data, 'experienceYears', 0, 40)
+        && isOptionalString(data, 'salaryLabel', 160)
+        && isOptionalString(data, 'payLevel', 40)
+        && isOptionalString(data, 'applicationFee', 160)
+        && isOptionalString(data, 'startDate', 30)
+        && isOptionalString(data, 'deadline', 30)
+        && isOptionalString(data, 'originalDeadline', 30)
+        && isOptionalString(data, 'effectiveDeadline', 30)
+        && isOptionalBool(data, 'deadlineExtended')
+        && isOptionalString(data, 'publicationDate', 30)
+        && isOptionalString(data, 'lastVerifiedAt', 40)
+        && (!('sourceStatus' in data) || data.sourceStatus in ['verified', 'monitoring', 'manual_only', 'unavailable'])
+        && isOptionalString(data, 'amendmentNote', 400)
+        && isOptionalStringList(data, 'amendmentHistory', 15)
+        && isOptionalString(data, 'archivedAt', 40)
+        && isOptionalString(data, 'examDate', 80)
+        && isOptionalString(data, 'selectionProcess', 400)
+        && isOptionalString(data, 'officialPdfUrl', 500)
+        && data.officialPageUrl is string && data.officialPageUrl.size() <= 500
+        && isOptionalString(data, 'officialApplyUrl', 500)
+        && data.verificationStatus in ['pending_review', 'verified', 'published', 'amended', 'closing_soon', 'closed', 'expired', 'cancelled']
+        && isOptionalString(data, 'sourceNote', 500)
+        && isOptionalString(data, 'sourceName', 160)
+        && isOptionalString(data, 'sourceUrl', 500)
+        && isOptionalString(data, 'summary', 1500)
+        && isOptionalString(data, 'department', 120)
+        && isOptionalString(data, 'sector', 40)
+        && isOptionalString(data, 'subCategory', 80)
+        && isOptionalString(data, 'vacanciesText', 80)
+        && isOptionalString(data, 'locationText', 120)
+        && isOptionalString(data, 'workMode', 40)
+        && isOptionalString(data, 'checksum', 80)
+        && isOptionalBool(data, 'isVerified')
+        && isOptionalBool(data, 'upstreamOrigin')
+        && isOptionalString(data, 'upstreamUpdatedAt', 40)
+        && isOptionalBool(data, 'extractedByAI')
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExamEvent(data) {
+      return data.id is string && isValidId(data.id)
+        && data.orgName is string && data.orgName.size() >= 2 && data.orgName.size() <= 160
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 200
+        && data.type in ['exam', 'deadline', 'correction', 'admit_card', 'answer_key', 'result', 'interview']
+        && isOptionalString(data, 'category', 60)
+        && isOptionalString(data, 'state', 80)
+        && data.eventDate is string && data.eventDate.size() >= 4 && data.eventDate.size() <= 30
+        && data.officialUrl is string && data.officialUrl.size() <= 500
+        && isOptionalString(data, 'instructions', 600)
+        && data.verificationStatus in ['pending_review', 'verified', 'published']
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedJob(data, userId) {
+      return data.userId == userId
+        && data.recId is string && isValidId(data.recId)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
+        && data.orgName is string && data.orgName.size() >= 2 && data.orgName.size() <= 160
+        && isOptionalString(data, 'category', 60)
+        && isOptionalString(data, 'deadline', 40)
+        && isOptionalString(data, 'collectionName', 60)
+        && isOptionalString(data, 'notes', 400)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidApplication(data, userId) {
+      return data.id is string && isValidId(data.id)
+        && data.userId == userId
+        && isOptionalString(data, 'recId', 128)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
+        && data.orgName is string && data.orgName.size() >= 2 && data.orgName.size() <= 160
+        && data.status in ['interested', 'planning', 'applied', 'correction', 'admit_card', 'exam_done', 'result_awaited', 'shortlisted', 'selected', 'not_selected']
+        && isOptionalString(data, 'deadline', 40)
+        && isOptionalString(data, 'reminderDate', 40)
+        && isOptionalString(data, 'notes', 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data, userId) {
+      return data.id is string && isValidId(data.id)
+        && data.userId == userId
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.body is string && data.body.size() >= 2 && data.body.size() <= 500
+        && data.type is string && data.type.size() <= 40
+        && isOptionalString(data, 'linkRecId', 128)
+        && data.isRead is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPrepAttempt(data, userId) {
+      return data.id is string && isValidId(data.id)
+        && data.userId == userId
+        && data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 80
+        && data.totalQuestions is number && data.totalQuestions >= 1 && data.totalQuestions <= 200
+        && data.correctAnswers is number && data.correctAnswers >= 0 && data.correctAnswers <= data.totalQuestions
+        && data.scorePercent is number && data.scorePercent >= 0 && data.scorePercent <= 100
+        && data.isAIGenerated is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.id is string && isValidId(data.id)
+        && data.actorUid == request.auth.uid
+        && data.actorEmail is string && data.actorEmail.size() <= 180
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.targetCollection is string && data.targetCollection.size() <= 80
+        && data.targetId is string && data.targetId.size() <= 128
+        && data.summary is string && data.summary.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
+    function isPublicRecruitmentStatus(status) {
+      return status in ['verified', 'published', 'amended', 'closing_soon', 'closed', 'expired', 'cancelled'];
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isVerified()
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().email == request.auth.token.email
+        && (incoming().role == 'candidate' || (isBootstrappedAdmin() && incoming().role == 'super_admin'))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isValidUserProfile(incoming())
+        && (
+          (
+            isOwner(userId)
+            && incoming().uid == existing().uid
+            && incoming().email == existing().email
+            && incoming().role == existing().role
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoURL', 'dob', 'nationality', 'state', 'category',
+              'highestQualification', 'stream', 'marksPercent', 'experienceYears',
+              'skills', 'preferredLocations', 'preferredCategories',
+              'notifyEmail', 'notifyInApp', 'updatedAt'
+            ])
+          )
+          || (
+            isSuperAdmin()
+            && incoming().uid == existing().uid
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+          )
+        );
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+
+      match /savedJobs/{recId} {
+        allow get: if isValidId(userId) && isValidId(recId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isValidId(userId) && isValidId(recId)
+          && isOwner(userId) && isVerified()
+          && isValidSavedJob(incoming(), userId)
+          && incoming().recId == recId
+          && incoming().createdAt == request.time;
+        allow update: if isValidId(userId) && isValidId(recId)
+          && isOwner(userId) && isVerified()
+          && isValidSavedJob(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().recId == existing().recId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['collectionName', 'notes', 'deadline']);
+        allow delete: if isValidId(userId) && isValidId(recId) && (isOwner(userId) || isSuperAdmin());
+      }
+
+      match /applications/{appId} {
+        allow get: if isValidId(userId) && isValidId(appId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isValidId(userId) && isValidId(appId)
+          && isOwner(userId) && isVerified()
+          && isValidApplication(incoming(), userId)
+          && incoming().id == appId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(appId)
+          && isOwner(userId) && isVerified()
+          && isValidApplication(incoming(), userId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deadline', 'reminderDate', 'notes', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(appId) && isOwner(userId);
+      }
+
+      match /notifications/{notifId} {
+        allow get: if isValidId(userId) && isValidId(notifId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(notifId)
+          && isVerified() && (isOwner(userId) || isAdmin())
+          && isValidNotification(incoming(), userId)
+          && incoming().id == notifId
+          && incoming().createdAt == request.time;
+        allow update: if isValidId(userId) && isValidId(notifId)
+          && isOwner(userId) && isVerified()
+          && isValidNotification(incoming(), userId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+        allow delete: if isValidId(userId) && isValidId(notifId) && isOwner(userId);
+      }
+
+      match /prepAttempts/{attemptId} {
+        allow get: if isValidId(userId) && isValidId(attemptId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(attemptId)
+          && isOwner(userId) && isVerified()
+          && isValidPrepAttempt(incoming(), userId)
+          && incoming().id == attemptId
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(attemptId) && isOwner(userId);
+      }
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isSuperAdmin()
+        && isValidAdminRecord(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isSuperAdmin()
+        && isValidAdminRecord(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']);
+      allow delete: if isValidId(userId) && isSuperAdmin();
+    }
+
+    match /organisations/{orgId} {
+      allow get: if isValidId(orgId);
+      allow list: if true;
+      allow create: if isValidId(orgId) && isAdmin()
+        && isValidOrganisation(incoming())
+        && incoming().id == orgId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(orgId) && isAdmin()
+        && isValidOrganisation(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'shortName', 'category', 'jurisdiction', 'state',
+          'officialUrl', 'recruitmentUrl', 'description', 'monitoringStatus', 'updatedAt'
+        ]);
+      allow delete: if isValidId(orgId) && isSuperAdmin();
+    }
+
+    match /sources/{sourceId} {
+      allow get: if isValidId(sourceId);
+      allow list: if true;
+      allow create: if isValidId(sourceId) && isAdmin()
+        && isValidSource(incoming())
+        && incoming().id == sourceId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sourceId) && isAdmin()
+        && isValidSource(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'orgName', 'department', 'officialUrl', 'recruitmentUrl', 'category',
+          'jurisdiction', 'state', 'method', 'frequency', 'healthStatus',
+          'failureCount', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(sourceId) && isSuperAdmin();
+    }
+
+    match /recruitments/{recId} {
+      allow get: if isValidId(recId) && (isPublicRecruitmentStatus(existing().verificationStatus) || isAdmin());
+      allow list: if isPublicRecruitmentStatus(existing().verificationStatus) || isAdmin();
+      allow create: if isValidId(recId) && isAdmin()
+        && isValidRecruitment(incoming())
+        && incoming().id == recId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(recId) && isAdmin()
+        && isValidRecruitment(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'orgId', 'orgName', 'title', 'postName', 'advtNo', 'category', 'jurisdiction',
+          'state', 'vacancies', 'minQualification', 'qualificationDetail', 'streams',
+          'minMarksPercent', 'minAge', 'maxAge', 'ageCutoffDate', 'ageRelaxationNote',
+          'experienceYears', 'salaryLabel', 'payLevel', 'applicationFee', 'startDate',
+          'deadline', 'originalDeadline', 'effectiveDeadline', 'deadlineExtended',
+          'publicationDate', 'lastVerifiedAt', 'sourceStatus', 'amendmentNote',
+          'amendmentHistory', 'archivedAt', 'examDate', 'selectionProcess', 'officialPdfUrl',
+          'officialPageUrl', 'officialApplyUrl', 'verificationStatus', 'sourceNote',
+          'sourceName', 'sourceUrl', 'summary', 'department', 'sector', 'subCategory',
+          'vacanciesText', 'locationText', 'workMode', 'checksum', 'isVerified',
+          'upstreamOrigin', 'upstreamUpdatedAt', 'extractedByAI', 'updatedAt'
+        ]);
+      allow delete: if isValidId(recId) && isSuperAdmin();
+    }
+
+    match /examEvents/{eventId} {
+      allow get: if isValidId(eventId) && (existing().verificationStatus in ['verified', 'published'] || isAdmin());
+      allow list: if existing().verificationStatus in ['verified', 'published'] || isAdmin();
+      allow create: if isValidId(eventId) && isAdmin()
+        && isValidExamEvent(incoming())
+        && incoming().id == eventId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(eventId) && isAdmin()
+        && isValidExamEvent(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'orgName', 'title', 'type', 'category', 'state', 'eventDate',
+          'officialUrl', 'instructions', 'verificationStatus', 'updatedAt'
+        ]);
+      allow delete: if isValidId(eventId) && isSuperAdmin();
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin()
+        && isValidAuditLog(incoming())
+        && incoming().id == logId
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
