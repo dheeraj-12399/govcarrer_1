@@ -370,6 +370,72 @@ service cloud.firestore {
       return status in ['verified', 'published', 'amended', 'closing_soon', 'closed', 'expired', 'cancelled'];
     }
 
+    function isValidDeviceRegistration(data, userId, deviceId) {
+      return data.deviceId == deviceId
+        && isValidId(deviceId)
+        && data.userId == userId
+        && data.platform in ['android', 'web', 'ios']
+        && isOptionalString(data, 'fcmToken', 512)
+        && isOptionalString(data, 'appVersion', 40)
+        && isOptionalStringList(data, 'topics', 20)
+        && data.enabled is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppRelease(data) {
+      return data.id is string && isValidId(data.id)
+        && data.packageName is string && data.packageName.size() >= 3 && data.packageName.size() <= 160
+        && data.versionName is string && data.versionName.size() >= 1 && data.versionName.size() <= 40
+        && data.versionCode is number && data.versionCode >= 1 && data.versionCode <= 1000000000
+        && data.minSupportedVersionCode is number && data.minSupportedVersionCode >= 1 && data.minSupportedVersionCode <= data.versionCode
+        && data.isMandatory is bool
+        && isOptionalString(data, 'supportedAndroid', 40)
+        && isOptionalString(data, 'releaseNotes', 2000)
+        && data.sha256 is string && data.sha256.size() == 64
+        && data.fileSizeBytes is number && data.fileSizeBytes > 0 && data.fileSizeBytes <= 200000000
+        && data.fileName is string && data.fileName.size() >= 4 && data.fileName.size() <= 160
+        && data.signingVerified is bool
+        && isOptionalString(data, 'signingCertSha256', 96)
+        && data.status in ['pending_approval', 'approved', 'published', 'rolled_back', 'archived']
+        && isOptionalNumber(data, 'downloadCount', 0, 100000000)
+        && data.uploadedBy is string && data.uploadedBy.size() <= 180
+        && isOptionalString(data, 'approvedBy', 180)
+        && isOptionalString(data, 'publishedBy', 180)
+        && isOptionalString(data, 'publishedAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.id is string && isValidId(data.id)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 2 && data.message.size() <= 500
+        && data.type in ['info', 'alert', 'exam', 'result', 'deadline', 'app_update']
+        && isOptionalString(data, 'ctaLabel', 60)
+        && isOptionalString(data, 'ctaUrl', 400)
+        && data.priority in ['normal', 'high']
+        && data.active is bool
+        && isOptionalBool(data, 'showOnHome')
+        && isOptionalBool(data, 'showInApp')
+        && isOptionalString(data, 'expiresAt', 40)
+        && data.createdBy is string && data.createdBy.size() <= 180
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationCampaign(data) {
+      return data.id is string && isValidId(data.id)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.body is string && data.body.size() >= 2 && data.body.size() <= 500
+        && data.category is string && data.category.size() <= 60
+        && isOptionalString(data, 'deepLink', 200)
+        && isOptionalString(data, 'targetTopic', 80)
+        && data.status in ['staged', 'sent', 'failed']
+        && isOptionalBool(data, 'fcmConfigured')
+        && data.createdBy is string && data.createdBy.size() <= 180
+        && data.createdAt is timestamp;
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -505,6 +571,22 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isValidId(userId) && isValidId(attemptId) && isOwner(userId);
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isValidId(userId) && isValidId(deviceId) && (isOwner(userId) || isOperationalAdmin());
+        allow list: if isOwner(userId) || isOperationalAdmin();
+        allow create: if isValidId(userId) && isValidId(deviceId)
+          && isOwner(userId) && isVerified()
+          && isValidDeviceRegistration(incoming(), userId, deviceId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(deviceId)
+          && isOwner(userId) && isVerified()
+          && isValidDeviceRegistration(incoming(), userId, deviceId)
+          && incoming().userId == existing().userId
+          && incoming().deviceId == existing().deviceId
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(deviceId) && isOwner(userId);
       }
     }
 
@@ -680,6 +762,51 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNotes', 'resolvedBy', 'updatedAt']);
       allow delete: if isValidId(issueId) && isSuperAdmin();
+    }
+
+    match /appReleases/{releaseId} {
+      allow get: if isValidId(releaseId) && (existing().status == 'published' || isOperationalAdmin());
+      allow list: if existing().status == 'published' || isOperationalAdmin();
+      allow create: if isValidId(releaseId) && isSuperAdmin()
+        && isValidAppRelease(incoming())
+        && incoming().id == releaseId
+        && incoming().status == 'pending_approval'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(releaseId) && isSuperAdmin()
+        && isValidAppRelease(incoming())
+        && incoming().id == existing().id
+        && incoming().sha256 == existing().sha256
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && (existing().active == true || isOperationalAdmin());
+      allow list: if existing().active == true || isOperationalAdmin();
+      allow create: if isValidId(announcementId) && isOperationalAdmin()
+        && isValidAnnouncement(incoming())
+        && incoming().id == announcementId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(announcementId) && isOperationalAdmin()
+        && isValidAnnouncement(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(announcementId) && isOperationalAdmin();
+    }
+
+    match /notificationCampaigns/{campaignId} {
+      allow get: if isValidId(campaignId) && isOperationalAdmin();
+      allow list: if isOperationalAdmin();
+      allow create: if isValidId(campaignId) && isOperationalAdmin()
+        && isValidNotificationCampaign(incoming())
+        && incoming().id == campaignId
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
     }
   }
 }

@@ -68,6 +68,36 @@ export default defineConfig(() => {
                 cacheableResponse: { statuses: [0, 200] },
               },
             },
+            {
+              urlPattern: /\/api\/opportunities(\?.*)?$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'govcareer-opportunities-cache',
+                networkTimeoutSeconds: 6,
+                expiration: { maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
+              urlPattern: /\/api\/upstream\/(sources|exams)(\?.*)?$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'govcareer-reference-cache',
+                networkTimeoutSeconds: 6,
+                expiration: { maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
+              urlPattern: /\/api\/content\/announcements(\?.*)?$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'govcareer-announcements-cache',
+                networkTimeoutSeconds: 5,
+                expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 6 },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
           ],
         },
         devOptions: {

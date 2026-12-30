@@ -54,6 +54,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
                 { label: 'Exam Preparation Studio', view: 'prep' as AppView },
                 { label: 'Pay Level & Career Tools', view: 'tools' as AppView },
                 { label: 'Official Source Registry', view: 'sources' as AppView },
+                { label: 'Download Android App', view: 'app_download' as AppView },
               ].map((l) => (
                 <li key={l.label}>
                   <button onClick={() => onNavigate(l.view)} className="hover:text-[#7050D8] transition-colors cursor-pointer">

@@ -51,6 +51,9 @@ export const RECRUITMENT_CATEGORIES = [
   { id: 'Education', label: 'Education', short: 'Education', desc: 'KVS, NVS, IITs, NITs & Central Universities', view: 'explore' as const },
   { id: 'Engineering & Technical', label: 'Engineering & Technical', short: 'Engineering', desc: 'JE, AE, Scientists & Technical Cadres', view: 'explore' as const },
   { id: 'Police & Uniformed', label: 'Police & Uniformed', short: 'Police & CAPF', desc: 'CAPF, State Police, SI & Constable', view: 'explore' as const },
+  { id: 'IT & Private Sector', label: 'IT & Private Sector', short: 'IT & Private', desc: 'Software, Engineering & Verified Private Drives', view: 'explore' as const },
+  { id: 'Internships & Apprenticeships', label: 'Internships & Apprenticeships', short: 'Internships', desc: 'PSU Apprentices, Govt Internships & NATS/NAPS', view: 'explore' as const },
+  { id: 'GATE & Competitive Exams', label: 'GATE & Competitive Exams', short: 'GATE & Exams', desc: 'GATE-linked PSU, M.Tech & National Fellowship Calls', view: 'explore' as const },
 ] as const;
 
 export const QUALIFICATIONS = [

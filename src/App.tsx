@@ -9,6 +9,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { Navbar } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { OfflineIndicator } from './components/PWAUI';
+import { AnnouncementBanner } from './components/AnnouncementBanner';
 import { HomePage } from './pages/HomePage';
 import { ExplorePage } from './pages/ExplorePage';
 import { DetailPage } from './pages/DetailPage';
@@ -21,6 +22,7 @@ import { PrepStudioPage } from './pages/PrepStudioPage';
 import { CareerToolsPage } from './pages/CareerToolsPage';
 import { AdminConsolePage } from './pages/AdminConsolePage';
 import { PrivacyPage } from './pages/PrivacyPage';
+import { AppDownloadPage } from './pages/AppDownloadPage';
 import {
   createApplication,
   fetchOrganisations,
@@ -89,6 +91,7 @@ function GovCareerShell() {
       if (window.location.pathname === '/admin') return 'admin';
       if (window.location.pathname === '/login') return 'auth';
       if (window.location.pathname === '/dashboard') return 'dashboard';
+      if (window.location.pathname === '/app') return 'app_download';
     }
     return 'home';
   });
@@ -209,8 +212,10 @@ function GovCareerShell() {
         setView('auth');
       } else if (window.location.pathname === '/dashboard') {
         setView('dashboard');
+      } else if (window.location.pathname === '/app') {
+        setView('app_download');
       } else {
-        setView((prev) => (prev === 'admin' || prev === 'auth' ? 'home' : prev));
+        setView((prev) => (prev === 'admin' || prev === 'auth' || prev === 'app_download' ? 'home' : prev));
       }
     };
     window.addEventListener('popstate', onPopState);
@@ -221,7 +226,15 @@ function GovCareerShell() {
     setView(next);
     if (typeof window !== 'undefined') {
       const targetPath =
-        next === 'admin' ? '/admin' : next === 'auth' ? '/login' : next === 'dashboard' ? '/dashboard' : '/';
+        next === 'admin'
+          ? '/admin'
+          : next === 'auth'
+          ? '/login'
+          : next === 'dashboard'
+          ? '/dashboard'
+          : next === 'app_download'
+          ? '/app'
+          : '/';
       if (window.location.pathname !== targetPath) {
         window.history.pushState({}, '', targetPath);
       }
@@ -411,6 +424,10 @@ function GovCareerShell() {
       return <PrivacyPage />;
     }
 
+    if (view === 'app_download') {
+      return <AppDownloadPage onNavigate={navigate} />;
+    }
+
     return (
       <HomePage
         recruitments={recruitments}
@@ -431,6 +448,7 @@ function GovCareerShell() {
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF9FD] text-[#211B35]">
       <Navbar activeView={view} onNavigate={navigate} />
+      {view !== 'admin' && <AnnouncementBanner onNavigate={navigate} />}
       {syncError && (
         <div className="bg-[#FEF2F2] border-b border-[#FECACA] px-4 py-2 text-center text-xs font-semibold text-[#B91C1C]">
           {syncError}

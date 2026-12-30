@@ -19,6 +19,10 @@ import {
   BadgeCheck,
   Award,
   TrendingUp,
+  Briefcase,
+  Code2,
+  Smartphone,
+  Trophy,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -73,6 +77,9 @@ const CATEGORY_ICONS: Record<string, React.ComponentType<{ className?: string }>
   Education: GraduationCap,
   'Engineering & Technical': Cpu,
   'Police & Uniformed': BadgeCheck,
+  'IT & Private Sector': Code2,
+  'Internships & Apprenticeships': Briefcase,
+  'GATE & Competitive Exams': Trophy,
 };
 
 export const HomePage: React.FC<HomePageProps> = ({
@@ -375,13 +382,14 @@ export const HomePage: React.FC<HomePageProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
           {RECRUITMENT_CATEGORIES.map((cat) => {
             const Icon = CATEGORY_ICONS[cat.id] || Landmark;
             const catId: string = cat.id;
             const liveCount = activeRecruitments.filter((r) => {
               const rc = r.category.toLowerCase();
               const sec = (r.sector || '').toLowerCase();
+              const titleLower = (r.title || '').toLowerCase();
               if (catId === 'Central Government') return rc.includes('central') || rc.includes('upsc') || rc.includes('ssc');
               if (catId === 'State Government') return r.jurisdiction === 'state' || rc.includes('state');
               if (catId === 'Defence') return rc.includes('defence') || rc.includes('air force') || rc.includes('navy') || rc.includes('coast guard');
@@ -391,9 +399,12 @@ export const HomePage: React.FC<HomePageProps> = ({
               if (catId === 'PSU') return sec === 'psu' || rc.includes('psu');
               if (catId === 'Research & Science') return sec === 'research' || rc.includes('research');
               if (catId === 'Healthcare') return rc.includes('health');
-              if (catId === 'Education') return rc.includes('teaching') || rc.includes('faculty') || rc.includes('education') || rc.includes('gate');
-              if (catId === 'Engineering & Technical') return rc.includes('it') || rc.includes('software') || rc.includes('engineer');
+              if (catId === 'Education') return rc.includes('teaching') || rc.includes('faculty') || rc.includes('education');
+              if (catId === 'Engineering & Technical') return rc.includes('engineer') || rc.includes('technical');
               if (catId === 'Police & Uniformed') return rc.includes('capf') || rc.includes('police');
+              if (catId === 'IT & Private Sector') return sec === 'private' || rc.includes('it') || rc.includes('software') || rc.includes('private');
+              if (catId === 'Internships & Apprenticeships') return rc.includes('intern') || rc.includes('apprentice') || titleLower.includes('apprentice') || titleLower.includes('intern');
+              if (catId === 'GATE & Competitive Exams') return rc.includes('gate') || titleLower.includes('gate');
               return rc === catId.toLowerCase();
             }).length;
             const orgCount = organisations.filter((o) => o.category === cat.id).length;
@@ -608,6 +619,34 @@ export const HomePage: React.FC<HomePageProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Compact Official Android App Strip */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-16">
+        <div className="rounded-3xl bg-[#F3EEFF]/65 border border-[#D9C8FF] p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-5">
+          <div className="flex items-start gap-4">
+            <div className="w-11 h-11 rounded-2xl bg-[#7050D8] text-white flex items-center justify-center shrink-0">
+              <Smartphone className="w-5 h-5" />
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-[#7050D8]">Official Native Android Experience</p>
+              <h3 className="font-display text-lg font-bold text-[#211B35] mt-0.5">
+                Get the GovCareer Android App
+              </h3>
+              <p className="text-xs text-[#77718B] mt-1 max-w-xl leading-relaxed">
+                Built with Kotlin & Jetpack Compose, sharing the exact same recruitment feed, Firebase account sync, saved jobs, application tracker, and offline caching.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('app_download')}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer self-start md:self-auto"
+          >
+            Download APK / Install
+            <ArrowRight className="w-4 h-4" />
+          </button>
         </div>
       </section>
     </div>

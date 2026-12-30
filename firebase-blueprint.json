@@ -326,6 +326,91 @@
         "updatedAt": { "type": "object" }
       },
       "required": ["id", "reporterUid", "reporterEmail", "category", "subject", "description", "status", "createdAt", "updatedAt"]
+    },
+    "AppRelease": {
+      "title": "AppRelease",
+      "description": "Approved and staged native Android APK release metadata with SHA-256 verification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "packageName": { "type": "string", "maxLength": 160 },
+        "versionName": { "type": "string", "maxLength": 40 },
+        "versionCode": { "type": "number" },
+        "minSupportedVersionCode": { "type": "number" },
+        "isMandatory": { "type": "boolean" },
+        "supportedAndroid": { "type": "string", "maxLength": 40 },
+        "releaseNotes": { "type": "string", "maxLength": 2000 },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "fileSizeBytes": { "type": "number" },
+        "fileName": { "type": "string", "maxLength": 160 },
+        "signingVerified": { "type": "boolean" },
+        "signingCertSha256": { "type": "string", "maxLength": 96 },
+        "status": { "type": "string", "enum": ["pending_approval", "approved", "published", "rolled_back", "archived"] },
+        "downloadCount": { "type": "number" },
+        "uploadedBy": { "type": "string", "maxLength": 180 },
+        "approvedBy": { "type": "string", "maxLength": 180 },
+        "publishedBy": { "type": "string", "maxLength": 180 },
+        "publishedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "packageName", "versionName", "versionCode", "minSupportedVersionCode", "sha256", "fileSizeBytes", "fileName", "status", "uploadedBy", "createdAt", "updatedAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Admin-managed website and Android announcement banner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "message": { "type": "string", "maxLength": 500 },
+        "type": { "type": "string", "enum": ["info", "alert", "exam", "result", "deadline", "app_update"] },
+        "ctaLabel": { "type": "string", "maxLength": 60 },
+        "ctaUrl": { "type": "string", "maxLength": 400 },
+        "priority": { "type": "string", "enum": ["normal", "high"] },
+        "active": { "type": "boolean" },
+        "showOnHome": { "type": "boolean" },
+        "showInApp": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "createdBy": { "type": "string", "maxLength": 180 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "title", "message", "type", "priority", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "DeviceRegistration": {
+      "title": "DeviceRegistration",
+      "description": "Per-user push notification device token and category subscription preferences.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["android", "web", "ios"] },
+        "fcmToken": { "type": "string", "maxLength": 512 },
+        "appVersion": { "type": "string", "maxLength": 40 },
+        "topics": { "type": "array" },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["deviceId", "userId", "platform", "enabled", "updatedAt"]
+    },
+    "NotificationCampaign": {
+      "title": "NotificationCampaign",
+      "description": "Admin-staged or sent push notification campaign history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "body": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "maxLength": 60 },
+        "deepLink": { "type": "string", "maxLength": 200 },
+        "targetTopic": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["staged", "sent", "failed"] },
+        "fcmConfigured": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 180 },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "title", "body", "category", "status", "createdBy", "createdAt"]
     }
   },
   "firestore": {
@@ -349,6 +434,10 @@
       "schema": { "$ref": "#/entities/PrepAttempt" },
       "description": "Per-user practice quiz attempt scores."
     },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceRegistration" },
+      "description": "Private per-user FCM device token and notification topic subscriptions."
+    },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
       "description": "Authorised administrator role documents."
@@ -368,6 +457,18 @@
     "/examEvents/{eventId}": {
       "schema": { "$ref": "#/entities/ExamEvent" },
       "description": "Exam calendar events, admit cards, answer keys, and results."
+    },
+    "/appReleases/{releaseId}": {
+      "schema": { "$ref": "#/entities/AppRelease" },
+      "description": "Published native Android APK release records; staged releases visible only to admins."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/Announcement" },
+      "description": "Website and Android announcements managed by admins."
+    },
+    "/notificationCampaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/NotificationCampaign" },
+      "description": "Audit-visible push notification campaign staging and delivery records."
     },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

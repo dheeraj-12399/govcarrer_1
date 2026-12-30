@@ -197,6 +197,7 @@ export const Navbar: React.FC<NavbarProps> = ({ activeView, onNavigate }) => {
                 { label: 'Exam Preparation', view: 'prep' as AppView },
                 { label: 'Career Tools', view: 'tools' as AppView },
                 { label: 'Official Sources', view: 'sources' as AppView },
+                { label: 'Android App (APK)', view: 'app_download' as AppView },
                 { label: 'Saved Jobs', view: 'saved' as AppView },
                 { label: 'Application Tracker', view: 'tracker' as AppView },
                 ...(isAdmin ? [{ label: 'Admin Console', view: 'admin' as AppView }] : []),

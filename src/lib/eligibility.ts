@@ -217,16 +217,16 @@ export function evaluateEligibility(
 
   if (hasFailure) {
     status = 'not_eligible';
-    summary = 'One or more mandatory criteria are not met based on the rules recorded.';
+    summary = 'Not eligible — one or more mandatory criteria are not met under the recorded official rules.';
   } else if (missingFields.length > 0) {
     status = 'insufficient_info';
-    summary = `Add ${missingFields.join(', ')} to complete the deterministic check.`;
+    summary = `Insufficient information — add ${missingFields.join(', ')} to complete this rule-based check.`;
   } else if (hasWarning) {
     status = 'potentially_eligible';
-    summary = 'Meets recorded criteria; review the official notification PDF for stream or physical rules.';
+    summary = 'Potentially eligible — recorded criteria pass; verify stream, physical, or domicile rules in the official PDF.';
   } else {
     status = 'eligible';
-    summary = 'Meets all structured qualification, marks, age, and experience rules.';
+    summary = 'Eligible (preliminary) — meets all recorded qualification, marks, age, and experience rules.';
   }
 
   return {
@@ -235,6 +235,6 @@ export function evaluateEligibility(
     checks,
     missingFields,
     disclaimer:
-      'Rule-based preliminary assessment only. Final eligibility is strictly determined by the recruiting authority per the official notification.',
+      'Deterministic rule-based preliminary check only (4-state: Eligible, Potentially Eligible, Not Eligible, Insufficient Information). Final eligibility is decided solely by the recruiting authority under the official notification.',
   };
 }

@@ -32,6 +32,7 @@ import {
   trackVerifiedSession,
   type VerifiedAdminContext,
 } from './server/adminApi.ts';
+import { registerPlatformRoutes } from './server/platformApi.ts';
 import type { UserRole } from './src/types/govcareer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -47,6 +48,56 @@ app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Strict origin-checked CORS for /api/* (never wildcard '*' on authenticated APIs)
+const ALLOWED_CORS_ORIGINS = new Set<string>(
+  [
+    'https://govcareer.onrender.com',
+    'https://govcarrer-1.onrender.com',
+    process.env.APP_URL || '',
+  ]
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter((u) => u.startsWith('http://') || u.startsWith('https://'))
+);
+
+app.use('/api', (req, res, next) => {
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.trim()) {
+    const normalized = originHeader.trim().replace(/\/+$/, '');
+    const reqHost = req.headers.host || '';
+    let isAllowed = ALLOWED_CORS_ORIGINS.has(normalized);
+    if (!isAllowed) {
+      try {
+        const parsed = new URL(normalized);
+        if (reqHost && parsed.host === reqHost) {
+          isAllowed = true;
+        } else if (
+          process.env.NODE_ENV !== 'production' &&
+          (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+        ) {
+          isAllowed = true;
+        }
+      } catch {
+        isAllowed = false;
+      }
+    }
+    if (isAllowed) {
+      res.setHeader('Access-Control-Allow-Origin', normalized);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Expose-Headers', 'X-Checksum-SHA256, Content-Disposition');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(isAllowed ? 204 : 403).end();
+      return;
+    }
+  } else if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
   next();
 });
 
@@ -89,6 +140,88 @@ function decodeBase64Url(input: string): Buffer {
   return Buffer.from(normalized + pad, 'base64');
 }
 
+interface DecodedFirebaseClaims {
+  aud?: string;
+  iss?: string;
+  exp?: number;
+  iat?: number;
+  sub?: string;
+  user_id?: string;
+  email?: string;
+  email_verified?: boolean;
+  firebase?: { sign_in_provider?: string };
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<{
+  claims: DecodedFirebaseClaims;
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  authProvider: 'google.com' | 'password' | 'other';
+} | { error: string; email?: string }> {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    return { error: 'Invalid authentication token format.' };
+  }
+  let header: { alg?: string; kid?: string };
+  let payload: DecodedFirebaseClaims;
+  try {
+    header = JSON.parse(decodeBase64Url(parts[0]).toString('utf8')) as { alg?: string; kid?: string };
+    payload = JSON.parse(decodeBase64Url(parts[1]).toString('utf8')) as DecodedFirebaseClaims;
+  } catch {
+    return { error: 'Malformed authentication token payload.' };
+  }
+  if (header.alg !== 'RS256' || !header.kid) {
+    return { error: 'Unsupported token algorithm.' };
+  }
+  const certs = await getGooglePublicCerts();
+  const cert = certs[header.kid];
+  if (!cert) {
+    return { error: 'Unknown signing key.' };
+  }
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${parts[0]}.${parts[1]}`);
+  const validSig = verifier.verify(cert, decodeBase64Url(parts[2]));
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    !validSig ||
+    payload.aud !== FIREBASE_CONFIG.projectId ||
+    payload.iss !== `https://securetoken.google.com/${FIREBASE_CONFIG.projectId}` ||
+    !payload.exp ||
+    payload.exp < nowSec ||
+    !payload.email_verified
+  ) {
+    return {
+      error: 'Expired, invalid, or unverified authentication token.',
+      email: payload.email ? normalizeEmail(payload.email) : undefined,
+    };
+  }
+  const email = normalizeEmail(payload.email);
+  const uid = payload.user_id || payload.sub || '';
+  const providerRaw = payload.firebase?.sign_in_provider || 'google.com';
+  const authProvider: 'google.com' | 'password' | 'other' =
+    providerRaw === 'password' ? 'password' : providerRaw === 'google.com' ? 'google.com' : 'other';
+  return {
+    claims: payload,
+    uid,
+    email,
+    emailVerified: Boolean(payload.email_verified),
+    authProvider,
+  };
+}
+
+async function verifyFirebaseUserToken(
+  token: string
+): Promise<{ uid: string; email: string; emailVerified: boolean } | null> {
+  try {
+    const result = await verifyFirebaseIdToken(token);
+    if ('error' in result || !result.uid) return null;
+    return { uid: result.uid, email: result.email, emailVerified: result.emailVerified };
+  } catch {
+    return null;
+  }
+}
+
 async function verifyFirebaseAdmin(
   req: express.Request,
   res: express.Response,
@@ -107,60 +240,20 @@ async function verifyFirebaseAdmin(
       res.status(401).json({ error: 'Administrator sign-in required.' });
       return;
     }
-    const parts = token.split('.');
-    if (parts.length !== 3) {
-      res.status(401).json({ error: 'Invalid authentication token format.' });
-      return;
-    }
-    const header = JSON.parse(decodeBase64Url(parts[0]).toString('utf8')) as { alg?: string; kid?: string };
-    const payload = JSON.parse(decodeBase64Url(parts[1]).toString('utf8')) as {
-      aud?: string;
-      iss?: string;
-      exp?: number;
-      iat?: number;
-      sub?: string;
-      user_id?: string;
-      email?: string;
-      email_verified?: boolean;
-      firebase?: { sign_in_provider?: string };
-    };
-    if (header.alg !== 'RS256' || !header.kid) {
-      res.status(401).json({ error: 'Unsupported token algorithm.' });
-      return;
-    }
-    const certs = await getGooglePublicCerts();
-    const cert = certs[header.kid];
-    if (!cert) {
-      res.status(401).json({ error: 'Unknown signing key.' });
-      return;
-    }
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${parts[0]}.${parts[1]}`);
-    const validSig = verifier.verify(cert, decodeBase64Url(parts[2]));
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (
-      !validSig ||
-      payload.aud !== FIREBASE_CONFIG.projectId ||
-      payload.iss !== `https://securetoken.google.com/${FIREBASE_CONFIG.projectId}` ||
-      !payload.exp ||
-      payload.exp < nowSec ||
-      !payload.email_verified
-    ) {
+
+    const verified = await verifyFirebaseIdToken(token);
+    if ('error' in verified) {
       recordServerSecurityEvent({
-        userEmail: payload.email ? normalizeEmail(payload.email) : undefined,
+        userEmail: verified.email,
         eventType: 'admin_access_denied',
         ...ua,
         summary: `Rejected invalid/expired/unverified token on ${req.method} ${req.originalUrl}`,
       });
-      res.status(401).json({ error: 'Expired, invalid, or unverified authentication token.' });
+      res.status(401).json({ error: verified.error });
       return;
     }
 
-    const email = normalizeEmail(payload.email);
-    const uid = payload.user_id || payload.sub || '';
-    const providerRaw = payload.firebase?.sign_in_provider || 'google.com';
-    const authProvider: 'google.com' | 'password' | 'other' =
-      providerRaw === 'password' ? 'password' : providerRaw === 'google.com' ? 'google.com' : 'other';
+    const { claims: payload, uid, email, authProvider } = verified;
     const databaseId = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
 
     // Track verified active session digest (zero raw token stored)
@@ -260,6 +353,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     service: 'GovCareer Intelligence API',
+    websiteVersion: '2.4.0',
     aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
     upstreamConnected: sync.connected,
     upstreamBaseUrl: sync.baseUrl,
@@ -425,6 +519,15 @@ registerAdminRoutes(app, {
   getSyncStatus,
   getSyncedOpportunities,
   requireAdmin: verifyFirebaseAdmin,
+});
+
+// Register unified platform routes (APK releases, sync manifest, announcements, FCM device/campaign staging)
+registerPlatformRoutes(app, {
+  projectId: FIREBASE_CONFIG.projectId,
+  databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
+  getSyncStatus,
+  requireAdmin: verifyFirebaseAdmin,
+  verifyUserToken: verifyFirebaseUserToken,
 });
 
 // Safe official source connectivity check (Admin tool)

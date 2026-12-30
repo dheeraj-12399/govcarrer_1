@@ -412,6 +412,85 @@ export interface AdminUserDetail {
   securityEvents: SecurityEvent[];
 }
 
+export interface AndroidAppRelease {
+  id: string;
+  packageName: string;
+  versionName: string;
+  versionCode: number;
+  minSupportedVersionCode: number;
+  isMandatory: boolean;
+  supportedAndroid: string;
+  releaseNotes: string;
+  sha256: string;
+  fileSizeBytes: number;
+  fileName: string;
+  signingVerified: boolean;
+  signingCertSha256?: string;
+  status: 'pending_approval' | 'approved' | 'published' | 'rolled_back' | 'archived';
+  downloadCount: number;
+  uploadedBy: string;
+  approvedBy?: string;
+  publishedBy?: string;
+  publishedAt?: string;
+  createdAt?: Timestamp | Date | string;
+  updatedAt?: Timestamp | Date | string;
+}
+
+export interface WebsiteAnnouncement {
+  id: string;
+  title: string;
+  message: string;
+  type: 'info' | 'alert' | 'exam' | 'result' | 'deadline' | 'app_update';
+  ctaLabel?: string;
+  ctaUrl?: string;
+  priority: 'normal' | 'high';
+  active: boolean;
+  showOnHome: boolean;
+  showInApp: boolean;
+  expiresAt?: string;
+  createdBy: string;
+  createdAt?: Timestamp | Date | string;
+  updatedAt?: Timestamp | Date | string;
+}
+
+export interface SyncManifest {
+  websiteVersion: string;
+  contentVersion: string;
+  lastSyncAt: string | null;
+  istToday: string;
+  activeJobsCount: number;
+  archivedJobsCount: number;
+  closingSoonCount: number;
+  examsCount: number;
+  sourcesCount: number;
+  announcementsCount: number;
+  latestAndroidRelease: {
+    versionName: string;
+    versionCode: number;
+    minSupportedVersionCode: number;
+    isMandatory: boolean;
+    downloadUrl: string;
+    sha256: string;
+    fileSizeBytes: number;
+    supportedAndroid: string;
+    releaseNotes: string;
+    publishedAt: string | null;
+  } | null;
+}
+
+export interface NotificationCampaign {
+  id: string;
+  title: string;
+  body: string;
+  category: string;
+  deepLink: string;
+  targetTopic: string;
+  status: 'staged' | 'sent' | 'failed';
+  fcmConfigured: boolean;
+  createdBy: string;
+  createdAt?: Timestamp | Date | string;
+}
+
 export type AppView =
   | 'home'
   | 'explore'
@@ -434,4 +513,5 @@ export type AppView =
   | 'profile'
   | 'auth'
   | 'admin'
+  | 'app_download'
   | 'privacy';

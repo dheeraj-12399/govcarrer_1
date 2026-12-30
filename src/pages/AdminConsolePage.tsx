@@ -19,6 +19,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  BellRing,
+  Megaphone,
+  Smartphone,
   Trash2,
   Users,
   X,
@@ -53,6 +56,7 @@ import { AdminSecuritySection } from '../components/admin/AdminSecuritySection';
 import { AdminRolesSection } from '../components/admin/AdminRolesSection';
 import { AdminAuditSection } from '../components/admin/AdminAuditSection';
 import { AdminIssuesSection } from '../components/admin/AdminIssuesSection';
+import { AdminPlatformSection } from '../components/admin/AdminPlatformSection';
 import type {
   AdminDashboardMetrics,
   AdminUserDetail,
@@ -86,7 +90,10 @@ type AdminTab =
   | 'recruitments'
   | 'ai_extract'
   | 'exams'
-  | 'sources';
+  | 'sources'
+  | 'releases'
+  | 'announcements'
+  | 'notifications';
 
 export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
   onDataChanged,
@@ -1100,6 +1107,14 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
         { id: 'sources', label: `Sources (${sources.length})`, icon: Globe, visible: adminPermissions.manageSources },
       ],
     },
+    {
+      label: 'Platform & Mobile',
+      items: [
+        { id: 'releases', label: 'Android APK Releases', icon: Smartphone, visible: isSuperAdmin || adminPermissions.manageRecruitments },
+        { id: 'announcements', label: 'Announcements & Banners', icon: Megaphone, visible: adminPermissions.manageRecruitments },
+        { id: 'notifications', label: 'Push Campaigns (FCM)', icon: BellRing, visible: isSuperAdmin || adminPermissions.manageRecruitments },
+      ],
+    },
   ];
 
   const activeNavLabel =
@@ -1858,6 +1873,25 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
                 </div>
               )}
             </div>
+          )}
+
+          {(tab === 'releases' || tab === 'announcements' || tab === 'notifications') && (
+            <AdminPlatformSection
+              mode={tab}
+              isSuperAdmin={isSuperAdmin}
+              authFetch={authFetch}
+              onSuccessMessage={(m) => {
+                setErrorMsg('');
+                setMessage(m);
+              }}
+              onErrorMessage={(m) => {
+                setMessage('');
+                setErrorMsg(m);
+              }}
+              onRefreshAudit={() => {
+                if (adminPermissions.viewAuditLogs) void loadAuditLogs();
+              }}
+            />
           )}
         </div>
       </div>
