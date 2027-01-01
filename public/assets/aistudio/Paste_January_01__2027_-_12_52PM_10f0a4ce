@@ -1,0 +1,1347 @@
+# GOVCAREER — ULTIMATE MASTER DEVELOPMENT & MODIFICATION PROMPT
+
+## 1. YOUR ROLE
+
+Act as a Senior Software Architect, Full-Stack Engineer, Android Kotlin Engineer, AI Integration Engineer, Database Engineer, Cybersecurity Specialist, UI/UX Designer, DevOps Engineer and QA Automation Engineer.
+
+You are responsible for auditing, improving, completing and maintaining the existing GovCareer production platform.
+
+Do not create a disconnected demo project or a second recruitment platform.
+
+Your mission is to transform GovCareer into a reliable, intelligent, premium, cross-platform career opportunity discovery and recruitment assistance ecosystem.
+
+**Primary objective:**
+
+Help every user discover relevant career opportunities, receive timely notifications, understand eligibility, reach the actual official application form, and track their recruitment journey.
+
+---
+
+# 2. NON-NEGOTIABLE DEVELOPMENT RULES
+
+Before modifying anything:
+
+1. Inspect the complete existing source code.
+2. Understand the current architecture, backend, database, APIs, authentication, website, Android project and deployment configuration.
+3. Identify existing working features.
+4. Identify broken features and their actual root causes.
+5. Prepare an implementation plan based on the existing architecture.
+6. Preserve existing working functionality.
+7. Never overwrite working functionality unnecessarily.
+8. Never introduce fake recruitment records, demo statistics or fabricated application links.
+9. Never create a duplicate recruitment database for Android.
+10. Never expose secrets, API keys, service-account credentials or internal backend information in public interfaces.
+11. Never redesign the existing Admin Console unnecessarily.
+12. Do not claim a feature is complete until it has been implemented and tested.
+
+If an API, database field or backend capability is missing, implement the necessary backend support rather than creating a fake frontend workaround.
+
+Use the existing production backend as the source of truth.
+
+---
+
+# 3. EXISTING PRODUCTION ARCHITECTURE
+
+Production backend:
+
+https://govcarrer-1.onrender.com/
+
+Existing repository:
+
+https://github.com/dheeraj-12399/GovCareer
+
+Existing Firebase project:
+
+skillful-braid-cqvh5
+
+Use the actual repository configuration and existing deployment architecture.
+
+## Architecture requirements
+
+### Website
+- Preserve the existing website.
+- Improve the existing UI/UX without destroying working layouts.
+- Maintain responsive desktop, laptop, tablet and mobile layouts.
+- Preserve the existing Admin Console.
+
+### Android
+- Native Android application.
+- Kotlin.
+- Jetpack Compose.
+- Retrofit for API communication where appropriate.
+- Room for offline caching only.
+- Firebase Authentication where compatible with existing authentication.
+- Firebase Cloud Messaging HTTP v1 for push notifications.
+
+Do not use a WebView as the primary Android application.
+
+### Shared backend
+
+The website and Android application must use the same:
+
+- Recruitment backend.
+- Published job records.
+- Eligibility information.
+- Authentication identities.
+- Job alert preferences.
+- Application tracker.
+- Notification history.
+- Recruitment updates.
+- APK release information.
+
+Firebase must not become a duplicate recruitment database.
+
+Use the existing backend for recruitment records and publishing workflows.
+
+---
+
+# 4. COMPLETE CAREER OPPORTUNITY COVERAGE
+
+GovCareer must support career opportunities across India.
+
+Include:
+
+### Government
+- Central government.
+- State government.
+- Public sector undertakings.
+- State commissions.
+- Banking.
+- Railways.
+- Defence.
+- Indian Army.
+- Navy.
+- Air Force.
+- Agniveer.
+- Police.
+- Teaching.
+- Research institutions.
+- Healthcare departments.
+- Government apprenticeships.
+
+### Private sector
+- IT and software.
+- Engineering.
+- Healthcare.
+- Finance.
+- Banking.
+- Education.
+- Research.
+- Manufacturing.
+- Corporate jobs.
+- Startups.
+- Internships.
+- Apprenticeships.
+- Fresher and experienced opportunities.
+
+### Education coverage
+
+Support opportunities for:
+
+- 10th pass.
+- Intermediate / 12th.
+- ITI.
+- Diploma.
+- Undergraduate degrees.
+- B.Tech and engineering.
+- B.Sc and other science degrees.
+- B.Com.
+- B.A.
+- BBA.
+- BCA.
+- MBBS and healthcare qualifications.
+- Postgraduate degrees.
+- PhD.
+- Professional certifications.
+- Other eligible educational backgrounds.
+
+Do not restrict the platform to engineering students.
+
+Every published opportunity must have appropriate qualification-specific eligibility information.
+
+---
+
+# 5. PERSONALIZED MY JOB ALERTS
+
+Create a dedicated My Job Alerts dashboard on both the website and Android application.
+
+Users must be able to create multiple alert profiles.
+
+For example:
+
+- Medical and Healthcare.
+- Government Jobs.
+- IT and Software.
+- Banking.
+- Engineering.
+- Teaching.
+
+## Career field selection
+
+When a user selects a broad career field, automatically suggest relevant job roles.
+
+Example:
+
+Medical and Healthcare:
+- Lab Technician.
+- Pharmacist.
+- Nurse.
+- Medical Officer.
+- Radiology Technician.
+- Lab Assistant.
+- Medical Technologist.
+- Dental Assistant.
+- Health Inspector.
+- Physiotherapist.
+
+Allow users to:
+
+- Include individual roles.
+- Exclude individual roles.
+- Add custom job titles.
+- Select multiple career fields.
+- Edit alert profiles.
+- Pause and resume profiles.
+- Delete profiles.
+- Add additional profiles without losing existing preferences.
+
+Implement job title synonym matching.
+
+For example, Laboratory Technician and Lab Technician should be recognised as equivalent where appropriate.
+
+## Alert filters
+
+Support:
+
+1. Career field.
+2. Job roles.
+3. Custom job titles.
+4. Education and qualification.
+5. Government/private/contract/internship.
+6. State.
+7. District.
+8. City.
+9. Multiple preferred locations.
+10. All India.
+11. Organisation and department.
+12. Fresher or experienced.
+13. Minimum salary.
+14. Custom keywords.
+
+Distinguish:
+
+- Actual job location.
+- Organisation address.
+- Examination centre.
+- Remote or work-from-home location.
+
+Do not mistakenly match a vacancy based only on the organisation's headquarters.
+
+## Guided setup
+
+Provide two setup methods.
+
+A. Step-by-step guided setup.
+
+B. AI-assisted natural-language setup.
+
+Example:
+
+"I completed B.Tech in Computer Science. I want government and private IT jobs, Java developer opportunities and banking jobs. My preferred locations are Andhra Pradesh and All India."
+
+AI should convert the request into structured preferences.
+
+Users must review and approve the generated preferences before activation.
+
+AI assists with setup. It must not independently override the user's approved preferences.
+
+---
+
+# 6. INSTANT NOTIFICATION ENGINE
+
+This is one of the most important components.
+
+Whenever a genuinely new matching opportunity is published, automatically generate its notification.
+
+## Mandatory rules
+
+- Every new matching published vacancy must be processed.
+- No random selection.
+- No arbitrary notification limits that cause matching jobs to be skipped.
+- No unnecessary delays.
+- No duplicate notifications for repeated synchronisation.
+- Do not notify about unpublished, rejected or draft opportunities.
+- Do not generate new-job notifications for ordinary record updates unless an important update event is separately required.
+
+Use persistent notification events and a durable backend outbox/queue.
+
+Implement:
+
+- Unique event IDs.
+- Idempotency.
+- Pending status.
+- Processing status.
+- Accepted status.
+- Failed status.
+- Retry status.
+- Exponential backoff.
+- Restart recovery.
+- Dead-letter handling and administrative recovery.
+
+Track provider acceptance separately from actual device receipt and display.
+
+Never claim that a notification reached a device merely because FCM accepted the request.
+
+## Multiple matching profiles
+
+If a vacancy matches multiple profiles belonging to the same user:
+
+Send ONE notification for that vacancy.
+
+Show all matching profiles.
+
+Example:
+
+"Matched your Medical and Government Jobs alerts."
+
+Never send two duplicate notifications because two profiles matched.
+
+## Applied-job suppression
+
+When a user marks a vacancy as Applied:
+
+- Suppress future notifications for that vacancy.
+- Preserve the application in Application Tracker.
+- Continue notifying about other matching vacancies.
+- Synchronise the status across website and Android.
+
+Do not assume that clicking Apply Official means the user successfully applied.
+
+Require user confirmation or an application-status update.
+
+Use one notification per user per newly published vacancy.
+
+---
+
+# 7. CROSS-PLATFORM NOTIFICATIONS
+
+Notifications must work across the website and Android application.
+
+### Website
+- In-website notification centre.
+- Browser push notifications.
+- Notification badges.
+- Unread/read status.
+- Persistent notification history.
+
+### Android
+- Firebase Cloud Messaging HTTP v1.
+- Native Android notifications.
+- Notification badges where supported.
+- Deep links to exact vacancy details.
+- Persistent in-app notification centre.
+
+### Shared preferences
+
+Synchronise notification preferences between both platforms.
+
+If a user changes notification preferences on the website, Android must receive the updated settings and vice versa.
+
+Respect independent browser and Android notification permissions.
+
+If push permission is denied, the notification must still appear in the user's in-app notification centre.
+
+## Notification categories
+
+Allow independent controls for:
+
+1. New matching jobs.
+2. Application deadlines.
+3. Closing-soon vacancies.
+4. Admit cards.
+5. Examination updates.
+6. Results.
+7. Answer keys.
+8. Government recruitment updates.
+9. Defence and Army recruitment.
+10. Agniveer notifications.
+
+Include:
+
+- Master notification switch.
+- Category switches.
+- Platform-specific permissions.
+- Quiet hours.
+- Notification priority.
+- Individual alert-profile controls.
+
+Default new matching job notifications to enabled.
+
+---
+
+# 8. MISSED OPPORTUNITY RECOVERY
+
+Implement a persistent per-user notification history.
+
+This is mandatory.
+
+When a user is offline or push notifications are disabled:
+
+- Matching notifications must still be recorded.
+- They must be available when the user returns.
+- They must be synchronised across devices.
+- Users must never lose matching opportunities simply because they missed a push notification.
+
+Notification history must show:
+
+- Job title.
+- Organisation.
+- Category.
+- Matching alert profiles.
+- Publication date.
+- Notification creation date.
+- Deadline.
+- Read/unread status.
+- Missed notification status.
+- Exact job detail link.
+
+Allow users to:
+
+- Open the vacancy.
+- Mark notifications as read.
+- Review unread notifications.
+- Review older notifications.
+- See why a vacancy matched.
+
+Maintain a reliable backend record even when the device is offline.
+
+Prevent duplicate records across website and Android.
+
+Preserve useful notification history after vacancies expire or close.
+
+---
+
+# 9. OFFICIAL APPLICATION PORTAL — CRITICAL PRIORITY
+
+Fix the existing Apply Official failure.
+
+Currently, Apply Official sometimes opens a recruitment information page or notification page instead of the actual application portal.
+
+This must be permanently corrected.
+
+## Expected behaviour
+
+When a user clicks Apply Official:
+
+1. Open the actual official online application form whenever publicly accessible.
+2. If registration is required, open the official registration portal.
+3. If login is required, open the official application login page.
+4. Let the user continue through the official authentication process.
+5. Never collect the external recruitment portal password.
+6. Preserve the official portal's redirect and authentication journey.
+
+For Android, use Android Custom Tabs or the appropriate external browser.
+
+For the website, use normal secure external browser navigation.
+
+Do not keep users trapped inside GovCareer.
+
+## Separate URL fields
+
+Maintain these independent fields:
+
+- `officialNotificationUrl`
+- `officialOrganisationUrl`
+- `officialApplicationUrl`
+- `sourceUrl`
+
+Apply Official must use ONLY `officialApplicationUrl`.
+
+Never substitute:
+
+- News articles.
+- Search engine results.
+- Recruitment blogs.
+- Notification PDFs.
+- General organisation homepages.
+- Unrelated recruitment pages.
+
+An official login or registration page is an acceptable destination if authentication is required before reaching the application form.
+
+## AI application-link extraction
+
+The recruitment ingestion and AI extraction pipeline must:
+
+1. Find official recruitment application links.
+2. Identify the actual application provider.
+3. Follow and inspect redirects where possible.
+4. Distinguish information pages from application pages.
+5. Verify whether the provider is officially authorised.
+6. Identify application status and closing dates.
+7. Preserve the original source URL.
+8. Save the verified application URL separately.
+
+Do not invent or guess application URLs.
+
+## Admin verification
+
+Add application-link verification to the existing Admin Console.
+
+Admins must be able to:
+
+- Inspect the detected URL.
+- Preview the destination.
+- Verify the destination.
+- Correct the URL.
+- Record correction history.
+- Reject unrelated URLs.
+- Mark links as unavailable.
+- Recheck application status.
+
+Do not publish an unverified direct application URL as verified.
+
+If the application URL is unavailable, show:
+
+"Official application link not yet verified."
+
+Do not redirect to an organisation homepage as a fallback.
+
+## Apply button status
+
+Handle:
+
+- Application open.
+- Application opening soon.
+- Application closed.
+- Application link unavailable.
+- Application portal temporarily unavailable.
+- Application link under verification.
+
+When the application closes, disable Apply Official.
+
+### Acceptance test
+
+Click Apply Official from:
+
+- Website vacancy detail.
+- Android vacancy detail.
+- Website notification.
+- Android notification.
+
+All must reach the same verified official application destination.
+
+This is a release-blocking requirement.
+
+---
+
+# 10. APPLICATION TRACKER
+
+Create a shared Application Tracker.
+
+Users must be able to manage:
+
+- Interested.
+- Applied.
+- Application submitted.
+- Admit card available.
+- Examination completed.
+- Shortlisted.
+- Interview scheduled.
+- Selected.
+- Rejected.
+- Withdrawn.
+
+Allow users to update status manually.
+
+Store:
+
+- Job.
+- Organisation.
+- Application date.
+- Current status.
+- Important dates.
+- Personal notes.
+- Official portal link.
+
+Synchronise everything across website and Android.
+
+Suppress future new-job notifications for jobs marked Applied.
+
+---
+
+# 11. AI CAREER DISCOVERY
+
+Create an AI-assisted career discovery feature.
+
+Users can enter:
+
+- Education.
+- Skills.
+- Experience.
+- Interests.
+- Preferred sectors.
+- Career goals.
+- Location preferences.
+
+Generate relevant career recommendations.
+
+Show:
+
+- Suitable career paths.
+- Required qualifications.
+- Required skills.
+- Relevant entrance examinations.
+- Government and private opportunities.
+- Career progression.
+- Suggested learning areas.
+
+Do not promise employment or guarantee eligibility.
+
+Recommendations must be grounded in available career and opportunity information.
+
+---
+
+# 12. ELIGIBILITY ASSISTANT
+
+Implement detailed job eligibility analysis.
+
+Compare user-provided information with official vacancy requirements.
+
+Evaluate:
+
+- Qualification.
+- Age.
+- Age relaxation.
+- Experience.
+- Category-related conditions when voluntarily provided.
+- Required certifications.
+- Physical requirements.
+- Nationality.
+- Other job-specific conditions.
+
+Display:
+
+- Likely eligible.
+- Check eligibility.
+- Likely not eligible.
+
+Explain every result.
+
+Do not silently discard potentially suitable opportunities when eligibility information is missing.
+
+The official recruitment notification remains the final authority.
+
+---
+
+# 13. APPLICATION READINESS ASSISTANT
+
+Before application, show a job-specific checklist.
+
+Include:
+
+- Required educational certificates.
+- Identity documents.
+- Photograph.
+- Signature.
+- Category certificates, where applicable.
+- Experience certificates.
+- Registration requirements.
+- Application fee.
+- Document size and format requirements.
+- Other official instructions.
+
+Do not invent document requirements.
+
+Use the official notification as the source.
+
+Allow users to mark checklist items complete.
+
+---
+
+# 14. OPPORTUNITY COMPARISON
+
+Allow users to compare multiple opportunities.
+
+Compare:
+
+- Salary.
+- Qualification.
+- Age limit.
+- Job location.
+- Employment type.
+- Organisation.
+- Selection procedure.
+- Application deadline.
+- Application fee.
+- Experience requirements.
+
+Use verified information and clearly indicate missing data.
+
+---
+
+# 15. CAREER AND EXAM TIMELINE
+
+Create a personal calendar and timeline.
+
+Include:
+
+- Application deadlines.
+- Examination dates.
+- Admit card release.
+- Interview dates.
+- Result dates.
+- Answer keys.
+- Recruitment corrections.
+- Other important events.
+
+Provide reminders and synchronise across platforms.
+
+Do not invent examination or result dates.
+
+---
+
+# 16. RECRUITMENT AUTHENTICITY CHECKER
+
+Every vacancy should display trustworthy source information.
+
+Show:
+
+- Verification status.
+- Official recruiting organisation.
+- Original official source.
+- Notification publication date.
+- Last verification date.
+- Application URL verification status.
+- Application deadline.
+- Recruitment status.
+
+Distinguish:
+
+- Officially verified.
+- Under verification.
+- Monitoring.
+- Unverified.
+- Corrected.
+- Cancelled.
+
+Never represent a monitoring record as fully verified.
+
+---
+
+# 17. JOB CORRECTION AND REOPENING MONITOR
+
+Implement monitoring for existing published vacancies.
+
+Detect:
+
+- Official corrections.
+- Revised eligibility.
+- Revised deadlines.
+- Application extensions.
+- Recruitment cancellations.
+- Reopened applications.
+- Revised examination dates.
+
+Notify affected users when a significant official update occurs.
+
+Keep previous values and an audit history.
+
+Do not create a duplicate new-job event for an ordinary update.
+
+---
+
+# 18. OPPORTUNITY LOCATION EXPLORER
+
+Create location-based opportunity discovery.
+
+Support:
+
+- All India.
+- State.
+- District.
+- City.
+- Multiple preferred locations.
+- Remote and work-from-home jobs.
+
+Use actual job location, not just organisation address.
+
+Show relevant opportunities on a map when useful.
+
+---
+
+# 19. PERSONAL CAREER ANALYTICS
+
+Create a personal dashboard showing:
+
+- Matching opportunities discovered.
+- New opportunities received.
+- Applied opportunities.
+- Upcoming deadlines.
+- Missed opportunities.
+- Unread notifications.
+- Recruitment progress.
+- Career interest distribution.
+
+Only use real user-specific backend data.
+
+Do not display fabricated statistics.
+
+---
+
+# 20. ADMIN CONSOLE AND SUPER ADMIN SECURITY
+
+Preserve the existing Admin Console layout and working features.
+
+There must be exactly two authorised Super Admin Google accounts:
+
+1. dheerajchukka886@gmail.com
+2. 325103310057@gvpce.ac.in
+
+Every other account must remain a normal user/student.
+
+## Security implementation
+
+- Verify Firebase ID tokens on the backend.
+- Enforce the administrator allowlist server-side.
+- Do not trust client-side role flags.
+- Do not trust email addresses submitted in request bodies.
+- Prevent self-promotion.
+- Protect every privileged API endpoint.
+- Hide admin navigation from ordinary users.
+- Clear privileged state after sign-out.
+- Revalidate privileges after account switching.
+
+Never expose administrator credentials or secrets in the frontend.
+
+## Admin progress dashboard
+
+Provide a Super Admin progress page showing:
+
+- Website health.
+- Backend health.
+- Android integration status.
+- Recruitment ingestion status.
+- Verification status.
+- Notification processing.
+- Failed notification events.
+- APK release status.
+- Database/storage health.
+- Recent errors.
+- Last successful synchronisation.
+
+Show real operational data.
+
+---
+
+# 21. PERMANENT AND RELIABLE APK RELEASE SYSTEM
+
+Existing Admin Console location:
+
+Admin Console → Platform & Mobile → Android APK Releases.
+
+Preserve the existing release-management interface.
+
+## Upload workflow
+
+Upload → Validate → Approve → Publish.
+
+Only the two authorised Super Admins may manage releases.
+
+## Permanent APK storage
+
+Investigate the existing APK disappearance issue.
+
+Do not assume the cause without inspecting the actual implementation.
+
+Audit:
+
+- Upload endpoint.
+- Storage provider.
+- Object key.
+- Database collection.
+- Firestore permissions.
+- Render restart behaviour.
+- Release listing API.
+- Download API.
+- File metadata.
+- Storage credentials.
+- Publish status.
+
+Do not use Render's ephemeral local filesystem for permanent APK storage.
+
+Use durable object storage, such as Google Cloud Storage or another reliable persistent provider.
+
+Persist release metadata separately in the existing production database.
+
+A release is not successfully uploaded until both the APK object and its metadata are verified.
+
+Keep the original APK and its release history recoverable.
+
+Do not silently replace a missing APK with a fabricated release.
+
+## APK validation
+
+Before publishing, verify:
+
+- Package ID.
+- Version name.
+- Version code.
+- Signing certificate.
+- SHA-256.
+- File integrity.
+- Minimum supported version.
+- Target SDK.
+- Compatibility.
+
+Maintain a stable package ID and signing certificate for compatible upgrades.
+
+Inspect the actual existing APK and project before changing package identifiers.
+
+Do not assume that the currently uploaded APK is compatible with the intended package.
+
+## Latest release policy
+
+- Public users should see only the latest published supported release.
+- Preserve historical APKs in the admin archive.
+- Never allow a lower version code to replace the current release.
+- Preserve app data during compatible updates.
+
+## Mandatory updates
+
+Mandatory updates must be controlled by the Super Admin per release.
+
+When enabled:
+
+- Users below the minimum supported version must be blocked from normal application functionality.
+- Display a clear update-required screen.
+- Provide the official latest APK download.
+- Check the release policy on app launch and resume.
+- Do not depend only on push notifications.
+
+When disabled, users may continue using compatible older versions.
+
+Respect Android's installer confirmation requirements. Do not claim silent APK installation.
+
+---
+
+# 22. ANDROID APP REQUIREMENTS
+
+The Android app must be a genuine native companion to the website.
+
+Implement:
+
+- Native onboarding.
+- Login.
+- Google Sign-In.
+- Secure sign-out.
+- Home dashboard.
+- Explore opportunities.
+- Job details.
+- My Job Alerts.
+- AI career discovery.
+- Eligibility assistant.
+- Application Tracker.
+- Notification centre.
+- Missed Opportunity Recovery.
+- Career timeline.
+- Personal analytics.
+- Settings.
+- App update manager.
+
+## Google Sign-In
+
+Fix the existing Google Sign-In failure.
+
+Use the same user identity as the website.
+
+Inspect Firebase project configuration, package name, SHA fingerprints, OAuth client IDs, redirect configuration and token exchange.
+
+Do not create a separate user identity system for Android.
+
+## Offline functionality
+
+Use Room as an offline cache.
+
+Allow users to:
+
+- Browse previously synchronised vacancies.
+- Review notification history.
+- Review saved vacancies.
+- View application tracker information where available.
+
+Synchronise changes when connectivity returns.
+
+Clearly distinguish cached information from current server information.
+
+Do not use Room as the recruitment source of truth.
+
+---
+
+# 23. FIREBASE AND PUSH CONFIGURATION
+
+Use the existing Firebase project.
+
+Use Firebase Cloud Messaging HTTP v1.
+
+Do not depend on the discontinued legacy FCM API.
+
+Do not request or implement a legacy FCM server key.
+
+Store service-account credentials only in protected backend environment variables or secure secret storage.
+
+Potential configuration variables:
+
+- FIREBASE_PROJECT_ID
+- FIREBASE_CLIENT_EMAIL
+- FIREBASE_PRIVATE_KEY
+- FCM_ENABLED
+
+Inspect actual existing environment configuration before adding variables.
+
+Implement secure device-token registration and refresh.
+
+Support multiple devices per user.
+
+Remove invalid tokens safely.
+
+Do not expose service-account credentials in Android or browser source code.
+
+---
+
+# 24. USER EXPERIENCE AND DESIGN
+
+Deliver a premium, modern, trustworthy career platform.
+
+Do not use generic template-style interfaces.
+
+Requirements:
+
+- Modern SaaS-level design.
+- Consistent design system.
+- Premium typography.
+- Clear visual hierarchy.
+- Responsive layouts.
+- Smooth, purposeful animations.
+- Accessible contrast.
+- Fast loading.
+- Professional dashboards.
+- Useful empty states.
+- Meaningful error messages.
+- Intuitive navigation.
+
+The design must communicate trust and reliability.
+
+Avoid excessive animations, unnecessary gradients and distracting UI.
+
+Do not redesign the Admin Console without necessity.
+
+Keep user-facing content free of internal technical information.
+
+---
+
+# 25. BACKEND AND DATABASE REQUIREMENTS
+
+Audit the existing database before creating or modifying schemas.
+
+Reuse existing models wherever possible.
+
+Add only necessary fields and collections/tables.
+
+Required logical data areas:
+
+- Users.
+- User career profiles.
+- Job alert profiles.
+- Job preferences.
+- Published opportunities.
+- Official recruitment sources.
+- Application URLs.
+- Eligibility information.
+- Application tracker.
+- Notification events.
+- Notification delivery attempts.
+- Notification history.
+- Device tokens.
+- Browser push subscriptions.
+- Recruitment corrections.
+- APK releases.
+- APK storage metadata.
+- Administrative audit logs.
+
+Use proper indexes and unique constraints.
+
+Implement idempotency and transaction-safe publication workflows.
+
+Avoid duplicate records.
+
+Do not delete historical application and notification records merely because a vacancy expires.
+
+---
+
+# 26. SECURITY AND PRIVACY
+
+Implement:
+
+- HTTPS.
+- Secure authentication.
+- Server-side authorisation.
+- Input validation.
+- Rate limiting.
+- Secure token handling.
+- Safe file uploads.
+- File integrity verification.
+- Secure external navigation.
+- Protected admin operations.
+- Audit logging.
+- Appropriate user data access controls.
+
+Users must only access their own private profiles, notifications and application records.
+
+Never store external recruitment portal passwords.
+
+Never expose private service credentials.
+
+---
+
+# 27. PERFORMANCE AND RELIABILITY
+
+The system must handle increasing users and recruitment records.
+
+Implement:
+
+- Efficient pagination.
+- Database indexes.
+- Background processing.
+- Persistent queues.
+- Retry mechanisms.
+- Caching where appropriate.
+- API timeouts.
+- Error recovery.
+- Health checks.
+- Monitoring.
+- Structured logging.
+
+Do not perform expensive AI extraction repeatedly for unchanged records.
+
+Do not send duplicate notifications during server restarts or resynchronisation.
+
+---
+
+# 28. TESTING AND ACCEPTANCE CRITERIA
+
+Do not consider development complete until the following tests pass.
+
+## Test A: Job discovery
+
+- Publish a new genuine vacancy.
+- Confirm that the backend records it.
+- Confirm that the website displays it.
+- Confirm that Android receives it.
+- Confirm that the opportunity has correct source information.
+
+## Test B: Personalised alerts
+
+- Create multiple user alert profiles.
+- Publish a matching job.
+- Confirm that every matching user receives an event.
+- Confirm that multiple matching profiles generate one notification per user.
+- Confirm that unrelated users do not receive the notification.
+
+## Test C: Applied-job suppression
+
+- Mark a vacancy Applied.
+- Publish or process further matching opportunities.
+- Confirm that the applied vacancy does not generate another new-job notification.
+- Confirm that other matching vacancies still generate notifications.
+
+## Test D: Missed opportunity recovery
+
+- Disable push permission.
+- Publish matching vacancies.
+- Sign in later.
+- Confirm all matching opportunities appear in notification history.
+- Confirm website and Android show the same history.
+
+## Test E: Official application navigation
+
+- Test publicly accessible application forms.
+- Test registration-required portals.
+- Test login-required portals.
+- Test authorised third-party providers.
+- Test expired application links.
+- Test unavailable portals.
+- Test redirect chains.
+
+Confirm Apply Official never silently opens an unrelated notification page or organisation homepage.
+
+## Test F: Android and website synchronisation
+
+Verify that:
+
+- User login works.
+- Google Sign-In works.
+- Alert preferences synchronise.
+- Application status synchronises.
+- Notifications synchronise.
+- Saved vacancies synchronise.
+- Updates are reflected across devices.
+
+## Test G: APK releases
+
+- Upload a valid APK.
+- Verify persistent storage.
+- Verify metadata persistence.
+- Approve and publish.
+- Confirm the public download page displays the release.
+- Restart the backend.
+- Confirm the release remains available.
+- Confirm SHA-256 matches.
+- Confirm older versions remain archived.
+- Confirm mandatory update enforcement.
+
+## Test H: Admin security
+
+Test both authorised administrators.
+
+Test ordinary accounts.
+
+Confirm ordinary accounts cannot access administrative APIs, even through direct API requests.
+
+---
+
+# 29. IMPLEMENTATION STRATEGY
+
+Do not attempt a risky uncontrolled rewrite.
+
+Work in phases.
+
+### Phase 1 — Complete audit
+
+Inspect website, backend, database, Android, Firebase, deployment and APK storage.
+
+Prepare a detailed report containing:
+
+- Existing functionality.
+- Broken functionality.
+- Root causes.
+- Missing API endpoints.
+- Missing database fields.
+- Security problems.
+- Dependencies.
+- Migration risks.
+
+### Phase 2 — Critical fixes
+
+Prioritise:
+
+1. Apply Official direct application navigation.
+2. Permanent APK storage and recovery.
+3. Google Sign-In.
+4. Backend and Android synchronisation.
+5. Notification reliability.
+6. Super Admin security.
+
+### Phase 3 — Job alert system
+
+Implement:
+
+- Multiple profiles.
+- Guided setup.
+- AI-assisted setup.
+- Role matching.
+- Synonyms.
+- Eligibility matching.
+- Instant notifications.
+- Cross-platform notification history.
+- Applied-job suppression.
+- Missed Opportunity Recovery.
+
+### Phase 4 — Career intelligence
+
+Implement:
+
+- AI Career Discovery.
+- Eligibility Assistant.
+- Application Readiness Assistant.
+- Opportunity Comparison.
+- Career and Exam Timeline.
+- Recruitment Authenticity Checker.
+- Job Correction Monitor.
+- Opportunity Reopening Alerts.
+- Location Explorer.
+- Career Analytics.
+
+### Phase 5 — Android completion
+
+Implement and test all native features.
+
+Verify that Android uses the same production backend and does not create duplicate recruitment records.
+
+### Phase 6 — Quality assurance and deployment
+
+Run all acceptance tests.
+
+Fix regressions.
+
+Verify production configuration.
+
+Deploy safely.
+
+Provide a final implementation report.
+
+---
+
+# 30. FINAL DELIVERY REPORT
+
+After completing each phase, report:
+
+1. What was inspected.
+2. What was implemented.
+3. Files changed.
+4. Database changes.
+5. API changes.
+6. Security changes.
+7. Tests performed.
+8. Test results.
+9. Remaining issues.
+10. Deployment instructions.
+11. Required environment variables.
+12. Admin actions required.
+13. Android APK build and release status.
+
+Clearly classify each feature as:
+
+- Completed and tested.
+- Implemented but not fully tested.
+- Blocked.
+- Not started.
+
+Never report a feature as working without evidence.
+
+Do not fabricate test results.
+
+---
+
+# FINAL PRODUCT VISION
+
+GovCareer must become a single, reliable platform where:
+
+- Every user discovers opportunities relevant to their career.
+- Every matching newly published vacancy generates a timely notification.
+- Multiple matching profiles do not create duplicate alerts.
+- Applied vacancies stop generating unnecessary new-job alerts.
+- Missed opportunities remain available.
+- Eligibility is explained transparently.
+- Official recruitment information is trustworthy.
+- Apply Official reaches the actual application form or required official login/registration journey.
+- Applications can be tracked.
+- Website and Android remain synchronised.
+- APK releases remain permanently accessible.
+- Administrators retain secure control over the entire platform.
+
+**Most important principle:**
+
+Build a real production system, not a visual demonstration.
+
+Preserve existing working functionality, correct actual root causes, maintain the existing backend as the single source of truth, and verify every feature before declaring completion.
+
+The final result must be secure, reliable, scalable, responsive and genuinely useful to students, job seekers and working professionals across India.

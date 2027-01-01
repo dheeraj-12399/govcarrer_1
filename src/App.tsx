@@ -23,6 +23,8 @@ import { CareerToolsPage } from './pages/CareerToolsPage';
 import { AdminConsolePage } from './pages/AdminConsolePage';
 import { PrivacyPage } from './pages/PrivacyPage';
 import { AppDownloadPage } from './pages/AppDownloadPage';
+import { MyJobAlertsPage } from './pages/MyJobAlertsPage';
+import { ComparePage } from './pages/ComparePage';
 import {
   createApplication,
   fetchOrganisations,
@@ -102,6 +104,16 @@ function GovCareerShell() {
     qualification?: string;
   }>({});
   const [selectedRec, setSelectedRec] = useState<Recruitment | null>(null);
+  const [suggestedAlertRole, setSuggestedAlertRole] = useState<string | undefined>(undefined);
+  const [compareIds, setCompareIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('govcareer_compare_ids');
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.slice(0, 4) : [];
+    } catch {
+      return [];
+    }
+  });
 
   const [recruitments, setRecruitments] = useState<Recruitment[]>([]);
   const [organisations, setOrganisations] = useState<Organisation[]>([]);
@@ -111,6 +123,22 @@ function GovCareerShell() {
   const [loadingPublic, setLoadingPublic] = useState(true);
 
   const [syncError, setSyncError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('govcareer_compare_ids', JSON.stringify(compareIds));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [compareIds]);
+
+  const handleToggleCompare = (rec: Recruitment) => {
+    setCompareIds((prev) => {
+      if (prev.includes(rec.id)) return prev.filter((id) => id !== rec.id);
+      if (prev.length >= 4) return [...prev.slice(1), rec.id];
+      return [...prev, rec.id];
+    });
+  };
 
   const loadPublicData = useCallback(async () => {
     setLoadingPublic(true);
@@ -162,11 +190,19 @@ function GovCareerShell() {
       for (const s of upSrcs) mergedSources.set(s.id, s);
       for (const s of fsSrcs) mergedSources.set(s.id, s);
 
-      // Merge exams (upstream + Firestore)
+      // Merge exams (verified live backend calendar + non-placeholder Firestore events)
+      const isPlaceholderExam = (val?: string) =>
+        /verify on|check official|see official portal|annual — check/i.test(val || '');
       const mergedExams = new Map<string, ExamEvent>();
       const upExams: ExamEvent[] = Array.isArray(upExamsRes?.items) ? upExamsRes.items : [];
-      for (const e of upExams) mergedExams.set(e.id, e);
-      for (const e of fsEvs) mergedExams.set(e.id, e);
+      for (const e of upExams) {
+        if (!isPlaceholderExam(e.eventDate)) mergedExams.set(e.id, e);
+      }
+      for (const e of fsEvs) {
+        if (!isPlaceholderExam(e.eventDate) && !mergedExams.has(e.id)) {
+          mergedExams.set(e.id, e);
+        }
+      }
 
       const finalRecs = Array.from(mergedRecs.values());
       setRecruitments(finalRecs);
@@ -287,17 +323,17 @@ function GovCareerShell() {
     await refreshSaved();
   };
 
-  const handleTrackApplication = async (rec: Recruitment) => {
+  const handleTrackApplication = async (rec: Recruitment, status: 'interested' | 'applied' = 'interested') => {
     if (!user) {
       navigate('auth');
-      throw new Error('Sign in with Google to track applications.');
+      throw new Error('Sign in to track applications.');
     }
     await createApplication(user.uid, {
       recId: rec.id,
       title: rec.title,
       orgName: rec.orgName,
-      status: 'interested',
-      deadline: rec.deadline || '',
+      status,
+      deadline: rec.effectiveDeadline || rec.deadline || '',
     });
   };
 
@@ -349,9 +385,13 @@ function GovCareerShell() {
         <DetailPage
           recruitment={selectedRec}
           isSaved={savedIds.has(selectedRec.id)}
+          isCompared={compareIds.includes(selectedRec.id)}
+          compareCount={compareIds.length}
           profile={profile}
           onBack={() => navigate('explore')}
           onToggleSave={handleToggleSave}
+          onToggleCompare={handleToggleCompare}
+          onOpenCompare={() => navigate('compare')}
           onTrackApplication={handleTrackApplication}
           onGoEligibility={() => navigate('eligibility')}
         />
@@ -394,7 +434,40 @@ function GovCareerShell() {
     }
 
     if (view === 'tools') {
-      return <CareerToolsPage />;
+      return (
+        <CareerToolsPage
+          onCreateAlertForRole={(role) => {
+            setSuggestedAlertRole(role);
+            navigate('alerts');
+          }}
+        />
+      );
+    }
+
+    if (view === 'alerts') {
+      return (
+        <MyJobAlertsPage
+          recruitments={recruitments}
+          onOpenRecruitment={handleOpenRecruitment}
+          onNavigate={navigate}
+          initialSuggestedRole={suggestedAlertRole}
+        />
+      );
+    }
+
+    if (view === 'compare') {
+      const compareItems = compareIds
+        .map((id) => recruitments.find((r) => r.id === id))
+        .filter((r): r is Recruitment => Boolean(r));
+      return (
+        <ComparePage
+          items={compareItems}
+          onRemove={(recId) => setCompareIds((prev) => prev.filter((x) => x !== recId))}
+          onClearAll={() => setCompareIds([])}
+          onOpenRecruitment={handleOpenRecruitment}
+          onExplore={() => navigate('explore')}
+        />
+      );
     }
 
 
@@ -447,7 +520,7 @@ function GovCareerShell() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF9FD] text-[#211B35]">
-      <Navbar activeView={view} onNavigate={navigate} />
+      <Navbar activeView={view} onNavigate={navigate} compareCount={compareIds.length} />
       {view !== 'admin' && <AnnouncementBanner onNavigate={navigate} />}
       {syncError && (
         <div className="bg-[#FEF2F2] border-b border-[#FECACA] px-4 py-2 text-center text-xs font-semibold text-[#B91C1C]">

@@ -88,7 +88,7 @@ function getProviderId(firebaseUser: User): 'google.com' | 'password' | 'other' 
   const providerRaw = firebaseUser.providerData?.[0]?.providerId || '';
   if (providerRaw === 'password') return 'password';
   if (providerRaw === 'google.com') return 'google.com';
-  return firebaseUser.email?.endsWith('@gmail.com') && !providerRaw ? 'google.com' : 'other';
+  return 'other';
 }
 
 function clearUserClientCaches(): void {
@@ -315,6 +315,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           };
           await setDoc(userRef, newProfile);
           if (gen !== authGenRef.current) return;
+          void firebaseUser
+            .getIdToken()
+            .then((idToken) =>
+              fetch('/api/auth/registration-sync', {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${idToken}` },
+              })
+            )
+            .catch(() => undefined);
           const created = await getDoc(userRef);
           if (gen !== authGenRef.current) return;
           if (created.exists()) {
@@ -452,12 +461,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         savedJobCount: 0,
         applicationCount: 0,
       };
-      await setDoc(doc(db, 'users', cred.user.uid), {
-        ...baseProfile,
-        profileCompletion: computeProfileCompletion(baseProfile),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }).catch(() => undefined);
+      const userRef = doc(db, 'users', cred.user.uid);
+      const existingSnap = await getDoc(userRef).catch(() => null);
+      if (!existingSnap || !existingSnap.exists()) {
+        await setDoc(userRef, {
+          ...baseProfile,
+          profileCompletion: computeProfileCompletion(baseProfile),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => undefined);
+      }
+
+      // Non-blocking cache invalidation so Admin Console picks up the new Firebase Auth user immediately
+      void cred.user
+        .getIdToken()
+        .then((idToken) =>
+          fetch('/api/auth/registration-sync', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${idToken}` },
+          })
+        )
+        .catch(() => undefined);
 
       let verificationSent = false;
       try {

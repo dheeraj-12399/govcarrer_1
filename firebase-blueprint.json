@@ -230,11 +230,60 @@
         "title": { "type": "string", "maxLength": 160 },
         "body": { "type": "string", "maxLength": 500 },
         "type": { "type": "string", "maxLength": 40 },
+        "category": { "type": "string", "maxLength": 40 },
         "linkRecId": { "type": "string", "maxLength": 128 },
+        "orgName": { "type": "string", "maxLength": 160 },
+        "matchedProfileNames": { "type": "array" },
+        "matchReason": { "type": "string", "maxLength": 240 },
+        "deadline": { "type": "string", "maxLength": 40 },
+        "missed": { "type": "boolean" },
+        "publishedAt": { "type": "string", "maxLength": 40 },
         "isRead": { "type": "boolean" },
         "createdAt": { "type": "object" }
       },
       "required": ["id", "userId", "title", "body", "type", "isRead", "createdAt"]
+    },
+    "JobAlertProfile": {
+      "title": "JobAlertProfile",
+      "description": "Personalized candidate job alert profile synced privately across web and mobile.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "enabled": { "type": "boolean" },
+        "careerFields": { "type": "array" },
+        "targetRoles": { "type": "array" },
+        "includeKeywords": { "type": "array" },
+        "excludeRoles": { "type": "array" },
+        "sectors": { "type": "array" },
+        "qualification": { "type": "string", "maxLength": 80 },
+        "experienceMax": { "type": "number" },
+        "allIndia": { "type": "boolean" },
+        "preferredStates": { "type": "array" },
+        "preferredCities": { "type": "array" },
+        "remoteAllowed": { "type": "boolean" },
+        "createdVia": { "type": "string", "enum": ["guided", "ai_assisted"] },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "userId", "name", "enabled", "allIndia", "remoteAllowed", "createdVia", "createdAt", "updatedAt"]
+    },
+    "NotificationPreferences": {
+      "title": "NotificationPreferences",
+      "description": "Per-user master notification controls, quiet hours, and independent category toggles.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "masterEnabled": { "type": "boolean" },
+        "pushOptIn": { "type": "boolean" },
+        "quietHoursEnabled": { "type": "boolean" },
+        "quietHoursStart": { "type": "string", "maxLength": 10 },
+        "quietHoursEnd": { "type": "string", "maxLength": 10 },
+        "categories": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["userId", "masterEnabled", "pushOptIn", "quietHoursEnabled", "categories", "updatedAt"]
     },
     "PrepAttempt": {
       "title": "PrepAttempt",
@@ -437,6 +486,14 @@
     "/users/{userId}/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/DeviceRegistration" },
       "description": "Private per-user FCM device token and notification topic subscriptions."
+    },
+    "/users/{userId}/alertProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/JobAlertProfile" },
+      "description": "Private per-user personalized job alert profiles."
+    },
+    "/users/{userId}/notificationPrefs/{prefId}": {
+      "schema": { "$ref": "#/entities/NotificationPreferences" },
+      "description": "Private per-user notification category toggles and quiet hours."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },

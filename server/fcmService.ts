@@ -1,4 +1,22 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function loadDefaultFirebaseProjectId(): string {
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, '..', 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: unknown };
+    return typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+const DEFAULT_FIREBASE_PROJECT_ID = loadDefaultFirebaseProjectId();
 
 export interface FcmConfigStatus {
   enabled: boolean;
@@ -38,7 +56,7 @@ function readFcmEnv(): {
   privateKey: string;
   enabledFlag: boolean;
 } {
-  const projectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  const projectId = (process.env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID || '').trim();
   const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
   const rawKey = process.env.FIREBASE_PRIVATE_KEY || '';
   const privateKey = rawKey.replace(/\\n/g, '\n').trim();

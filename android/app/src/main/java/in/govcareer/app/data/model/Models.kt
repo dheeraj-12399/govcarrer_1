@@ -70,15 +70,60 @@ data class ExamEvent(
     val orgName: String = "",
     val title: String = "",
     val type: String = "exam",
+    val category: String = "",
     val eventDate: String = "",
     val officialUrl: String = "",
-    val instructions: String = ""
+    val instructions: String = "",
+    val scheduleStatus: String = "CONFIRMED",
+    val applicationWindow: String = "",
+    val examDateLabel: String = "",
+    val resultDateLabel: String = "",
+    val lastVerifiedAt: String = "",
+    val scheduleRevised: Boolean = false
 )
 
 @Serializable
 data class ExamsResponse(
     val items: List<ExamEvent> = emptyList(),
     val total: Int = 0
+)
+
+@Serializable
+data class LiveExaminationRecord(
+    val id: String = "",
+    val name: String = "",
+    val shortName: String = "",
+    val yearSession: String = "",
+    val conductingAuthority: String = "",
+    val authorityKey: String = "",
+    val category: String = "",
+    val applicationWindowText: String = "",
+    val correctionWindowText: String = "",
+    val admitCardDate: String = "",
+    val examDatesText: String = "",
+    val resultDate: String = "",
+    val officialNotificationUrl: String = "",
+    val officialApplicationUrl: String = "",
+    val officialCalendarUrl: String = "",
+    val scheduleStatus: String = "NOT YET ANNOUNCED",
+    val verificationStatus: String = "unannounced",
+    val lastVerifiedAt: String = "",
+    val lastCheckedAt: String = "",
+    val scheduleRevised: Boolean = false,
+    val revisionNote: String = "",
+    val instructions: String = "",
+    val nextImportantLabel: String = "",
+    val nextImportantDate: String = "",
+    val daysUntilNext: Int? = null
+)
+
+@Serializable
+data class LiveExamsResponse(
+    val items: List<LiveExaminationRecord> = emptyList(),
+    val total: Int = 0,
+    val istToday: String = "",
+    val lastCheckedAt: String? = null,
+    val monitoredSourcesCount: Int = 0
 )
 
 @Serializable
@@ -103,16 +148,27 @@ data class AnnouncementsResponse(
 
 @Serializable
 data class LatestReleaseMeta(
+    val packageName: String = "in.govcareer.app",
     val versionName: String = "",
     val versionCode: Int = 1,
     val minSupportedVersionCode: Int = 1,
     val isMandatory: Boolean = false,
     val downloadUrl: String = "/api/app/download/latest",
     val sha256: String = "",
+    val signingCertSha256: String = "",
     val fileSizeBytes: Long = 0L,
     val supportedAndroid: String = "Android 8.0+ (API 26+)",
     val releaseNotes: String = "",
+    val binaryPresent: Boolean = true,
     val publishedAt: String? = null
+)
+
+@Serializable
+data class AppVersionResponse(
+    val available: Boolean = false,
+    val websiteVersion: String = "",
+    val message: String? = null,
+    val release: LatestReleaseMeta? = null
 )
 
 @Serializable

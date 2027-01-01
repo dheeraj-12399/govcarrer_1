@@ -22,6 +22,12 @@ import type {
   UserRole,
   Recruitment,
 } from '../src/types/govcareer.ts';
+import {
+  computeFirestoreProfileStats,
+  getCachedProfileDocs,
+  invalidateProfileStatsCache,
+  setCachedProfileDocs,
+} from './userProfileStats.ts';
 
 export interface VerifiedAdminContext {
   uid: string;
@@ -57,6 +63,9 @@ interface AdminApiOptions {
   getSyncStatus: () => UpstreamSyncStatus;
   getSyncedOpportunities: (includeArchived: boolean) => Recruitment[];
   requireAdmin: express.RequestHandler;
+  verifyRegistrationToken: (
+    token: string
+  ) => Promise<{ uid: string; email: string; emailVerified: boolean } | null>;
 }
 
 // =========================================================================
@@ -183,34 +192,105 @@ export async function getFirestoreDocRest(
   return decodeDoc(doc);
 }
 
+export function buildFirestoreRunQueryRequest(
+  projectId: string,
+  databaseId: string,
+  relativePath: string,
+  pageSize: number,
+  lastDocumentName?: string
+): { url: string; body: Record<string, unknown> } {
+  const segments = relativePath
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .filter(Boolean);
+  if (segments.length === 0 || segments.length % 2 === 0) {
+    throw new Error(`Invalid Firestore collection path: ${relativePath}`);
+  }
+  const collectionId = segments[segments.length - 1];
+  const parentPath = segments.slice(0, -1).map(encodeURIComponent).join('/');
+  const base = firestoreBaseUrl(projectId, databaseId);
+  const url = parentPath ? `${base}/${parentPath}:runQuery` : `${base}:runQuery`;
+
+  const structuredQuery: Record<string, unknown> = {
+    from: [{ collectionId }],
+    orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+    limit: pageSize,
+  };
+  if (lastDocumentName) {
+    structuredQuery.startAt = {
+      values: [{ referenceValue: lastDocumentName }],
+      before: false,
+    };
+  }
+  return { url, body: { structuredQuery } };
+}
+
+function extractFirestoreErrorSummary(rawBody: string): string {
+  try {
+    const parsed = JSON.parse(rawBody) as
+      | { error?: { status?: string; message?: string } }
+      | Array<{ error?: { status?: string; message?: string } }>;
+    const errObj = Array.isArray(parsed) ? parsed.find((x) => x?.error)?.error : parsed?.error;
+    if (errObj?.status || errObj?.message) {
+      return [errObj.status, errObj.message].filter(Boolean).join(': ').slice(0, 180);
+    }
+  } catch {
+    // Non-JSON error body
+  }
+  return rawBody.replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
 async function listFirestoreCollectionRest(
   projectId: string,
   databaseId: string,
   token: string,
   relativePath: string,
-  maxDocs = 500
+  maxDocs = 500,
+  opts?: { throwOnForbidden?: boolean }
 ): Promise<Record<string, unknown>[]> {
   const results: Record<string, unknown>[] = [];
-  let pageToken = '';
-  const base = `${firestoreBaseUrl(projectId, databaseId)}/${relativePath.replace(/^\/+/, '')}`;
+  let lastDocumentName: string | undefined;
 
   while (results.length < maxDocs) {
-    const pageSize = Math.min(200, maxDocs - results.length);
-    const url = `${base}?pageSize=${pageSize}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    const pageSize = Math.min(300, maxDocs - results.length);
+    const { url, body } = buildFirestoreRunQueryRequest(
+      projectId,
+      databaseId,
+      relativePath,
+      pageSize,
+      lastDocumentName
+    );
     const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
     });
     if (res.status === 404) return results;
     if (!res.ok) {
-      if (res.status === 403) return results;
-      throw new Error(`Firestore list failed (${res.status}) for ${relativePath}`);
+      if (res.status === 403 && !opts?.throwOnForbidden) return results;
+      const errText = await res.text().catch(() => '');
+      const summary = extractFirestoreErrorSummary(errText);
+      throw new Error(
+        summary
+          ? `Firestore query failed (${res.status}) for ${relativePath}: ${summary}`
+          : `Firestore query failed (${res.status}) for ${relativePath}`
+      );
     }
-    const json = (await res.json()) as { documents?: FirestoreDoc[]; nextPageToken?: string };
-    for (const d of json.documents || []) {
-      results.push(decodeDoc(d));
+    const rows = (await res.json()) as Array<{ document?: FirestoreDoc; readTime?: string }>;
+    const batchDocs: FirestoreDoc[] = [];
+    for (const row of rows) {
+      if (row.document) {
+        batchDocs.push(row.document);
+        results.push(decodeDoc(row.document));
+      }
     }
-    if (!json.nextPageToken) break;
-    pageToken = json.nextPageToken;
+    if (batchDocs.length < pageSize) break;
+    const nextCursor = batchDocs[batchDocs.length - 1]?.name;
+    if (!nextCursor || nextCursor === lastDocumentName) break;
+    lastDocumentName = nextCursor;
   }
   return results;
 }
@@ -342,14 +422,25 @@ function projectUserRecord(raw: Record<string, unknown>, savedCount?: number, ap
       ? 'candidate'
       : (['candidate', 'moderator', 'verifier', 'admin'].includes(rawRole) ? rawRole : 'candidate');
 
-  const rawProvider = String(raw.authProvider || 'google.com');
+  const rawProvider = typeof raw.authProvider === 'string' ? raw.authProvider.trim() : '';
+  const providerUnavailable = !rawProvider;
   const authProvider: 'google.com' | 'password' | 'other' =
-    rawProvider === 'password' ? 'password' : rawProvider === 'other' ? 'other' : 'google.com';
+    rawProvider === 'password' ? 'password' : rawProvider === 'google.com' ? 'google.com' : 'other';
+
+  const emailVerificationUnavailable = typeof raw.emailVerified !== 'boolean';
+  const emailVerified = typeof raw.emailVerified === 'boolean' ? raw.emailVerified : false;
+  const hasCreatedAt = Boolean(raw.createdAt && !Number.isNaN(new Date(String(raw.createdAt)).getTime()));
+  const profileIncomplete = providerUnavailable || emailVerificationUnavailable || !hasCreatedAt;
 
   const partial: AdminUserRecord = {
     uid: String(raw.uid || raw.id || ''),
     email,
-    displayName: String(raw.displayName || email.split('@')[0] || 'Candidate'),
+    displayName: String(raw.displayName || '').trim(),
+    nameUnavailable: !String(raw.displayName || '').trim(),
+    emailUnavailable: !email,
+    emailVerificationUnavailable,
+    providerUnavailable,
+    profileIncomplete,
     photoURL: typeof raw.photoURL === 'string' ? raw.photoURL : '',
     role: safeRole,
     dob: typeof raw.dob === 'string' ? raw.dob : undefined,
@@ -366,20 +457,20 @@ function projectUserRecord(raw: Record<string, unknown>, savedCount?: number, ap
     notifyEmail: Boolean(raw.notifyEmail),
     notifyInApp: raw.notifyInApp !== false,
     authProvider,
-    emailVerified:
-      typeof raw.emailVerified === 'boolean'
-        ? raw.emailVerified
-        : authProvider === 'google.com',
+    providerIds: providerUnavailable ? [] : [authProvider],
+    emailVerified,
     accountStatus: raw.accountStatus === 'suspended' && !isAllowlisted ? 'suspended' : 'active',
     suspensionReason: typeof raw.suspensionReason === 'string' ? raw.suspensionReason : undefined,
     suspendedAt: typeof raw.suspendedAt === 'string' ? raw.suspendedAt : undefined,
     suspendedBy: typeof raw.suspendedBy === 'string' ? raw.suspendedBy : undefined,
     lastLoginAt: raw.lastLoginAt ? String(raw.lastLoginAt) : undefined,
     lastActivityAt: raw.lastActivityAt ? String(raw.lastActivityAt) : raw.updatedAt ? String(raw.updatedAt) : undefined,
-    creationSource: typeof raw.creationSource === 'string' ? raw.creationSource : 'web_google_oauth',
+    creationSource: typeof raw.creationSource === 'string' ? raw.creationSource : undefined,
     savedJobCount: typeof savedCount === 'number' ? savedCount : Number(raw.savedJobCount || 0),
     applicationCount: typeof appCount === 'number' ? appCount : Number(raw.applicationCount || 0),
     profileCompletion: 0,
+    inFirebaseAuth: false,
+    profileMissingInFirestore: false,
     isAllowlistedSuperAdmin: isAllowlisted,
     createdAt: raw.createdAt ? String(raw.createdAt) : undefined,
     updatedAt: raw.updatedAt ? String(raw.updatedAt) : undefined,
@@ -418,6 +509,47 @@ function requirePermission(
   };
 }
 
+function requireSuperAdmin(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const auth = getCaller(req);
+  if (!auth || !auth.isSuperAdmin || !auth.emailVerified || !isAllowlistedSuperAdminIdentity(auth.email)) {
+    if (auth) {
+      recordServerSecurityEvent({
+        userId: auth.uid,
+        userEmail: auth.email,
+        eventType: 'admin_access_denied',
+        authProvider: auth.authProvider,
+        ...parseUserAgentSummary(req.headers['user-agent']),
+        summary: `Denied Super Admin route ${req.method} ${req.path} (role: ${auth.role})`,
+      });
+    }
+    res.status(403).json({
+      error: 'Access denied. This endpoint is restricted exclusively to the two authorised Super Administrators.',
+    });
+    return;
+  }
+  next();
+}
+
+async function loadFirestoreProfilesCached(
+  projectId: string,
+  databaseId: string,
+  token: string,
+  forceRefresh: boolean
+): Promise<{
+  docs: Record<string, unknown>[];
+  cached: boolean;
+  cacheAgeSeconds: number;
+  lastSyncedAt: string;
+}> {
+  const hit = getCachedProfileDocs(forceRefresh);
+  if (hit) return hit;
+  const docs = await listFirestoreCollectionRest(projectId, databaseId, token, 'users', 10000, {
+    throwOnForbidden: true,
+  });
+  const { lastSyncedAt } = setCachedProfileDocs(docs);
+  return { docs, cached: false, cacheAgeSeconds: 0, lastSyncedAt };
+}
+
 function getApproxRegionHeader(req: express.Request): string {
   const country = req.headers['cf-ipcountry'] || req.headers['x-appengine-country'];
   const timezone = typeof req.body?.approxRegion === 'string' ? req.body.approxRegion.slice(0, 60) : '';
@@ -428,7 +560,15 @@ function getApproxRegionHeader(req: express.Request): string {
 }
 
 export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions): void {
-  const { projectId, databaseId, apiKey, getSyncStatus, getSyncedOpportunities, requireAdmin } = opts;
+  const {
+    projectId,
+    databaseId,
+    apiKey,
+    getSyncStatus,
+    getSyncedOpportunities,
+    requireAdmin,
+    verifyRegistrationToken,
+  } = opts;
 
   // Lightweight rate limiter for all /api/admin/* endpoints
   app.use('/api/admin', (req, res, next) => {
@@ -482,6 +622,33 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
     res.json({ ok: true });
   });
 
+  // Rate-limited cache invalidation trigger after a client completes profile registration
+  // Uses Google public-cert RS256 ID-token signature verification (zero IAM / zero firebase-admin).
+  app.post('/api/auth/registration-sync', async (req, res) => {
+    const key = `reg-sync:${req.ip || 'unknown'}`;
+    if (!checkRateLimit(key, 20, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    if (!authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    try {
+      const idToken = authHeader.slice(7).trim();
+      const verified = await verifyRegistrationToken(idToken);
+      if (!verified?.uid) {
+        res.status(401).json({ error: 'Invalid or expired authentication token.' });
+        return;
+      }
+      invalidateProfileStatsCache();
+      res.json({ ok: true, cacheInvalidated: true });
+    } catch {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    }
+  });
+
   // 1. Verified caller identity & permissions check (never trust client-supplied role!)
   app.get('/api/admin/me', requireAdmin, (req, res) => {
     const auth = getCaller(req);
@@ -496,62 +663,27 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
     });
   });
 
-  // 2. Super Admin Dashboard Metrics (100% real Firestore + upstream sync + server telemetry)
+  // 2. Super Admin Dashboard Metrics (Free Starter Tier: Firestore registered profile records via verified ID token)
   app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
     const auth = getCaller(req);
+    const forceRefresh = req.query.refresh === '1';
     try {
-      const canReadUsers = ROLE_PERMISSION_MATRIX[auth.role].viewUsers;
+      const canReadUsers = auth.isSuperAdmin && auth.emailVerified && isAllowlistedSuperAdminIdentity(auth.email);
       const canReadSecurity = ROLE_PERMISSION_MATRIX[auth.role].viewSecurityAnalytics;
 
-      const [usersRaw, secRaw, fsRecsRaw] = await Promise.all([
-        canReadUsers ? listFirestoreCollectionRest(projectId, databaseId, auth.token, 'users', 500) : Promise.resolve([]),
+      const [fsUsersResult, secRaw, fsRecsRaw] = await Promise.all([
+        canReadUsers
+          ? loadFirestoreProfilesCached(projectId, databaseId, auth.token, forceRefresh).then(
+              (snap) => ({ ok: true as const, snap }),
+              (err) => ({
+                ok: false as const,
+                error: err instanceof Error ? err.message : 'Unable to read Firestore user profiles.',
+              })
+            )
+          : Promise.resolve(null),
         canReadSecurity ? listFirestoreCollectionRest(projectId, databaseId, auth.token, 'securityEvents', 400) : Promise.resolve([]),
         listFirestoreCollectionRest(projectId, databaseId, auth.token, 'recruitments', 500).catch(() => []),
       ]);
-
-      const users = usersRaw.map((u) => projectUserRecord(u));
-      const nowMs = Date.now();
-      const dayMs = 24 * 60 * 60 * 1000;
-      const todayKey = new Date(nowMs).toISOString().slice(0, 10);
-
-      let activeUsers = 0;
-      let newToday = 0;
-      let newThisWeek = 0;
-      let newThisMonth = 0;
-      let verifiedEmailUsers = 0;
-      let googleUsers = 0;
-      let passwordUsers = 0;
-      let suspendedAccounts = 0;
-      const roleCounts: Record<string, number> = {
-        super_admin: 0,
-        admin: 0,
-        verifier: 0,
-        moderator: 0,
-        candidate: 0,
-      };
-      const regByDay = new Map<string, number>();
-
-      for (const u of users) {
-        const createdMs = toTimestampMs(u.createdAt);
-        const createdKey = toIsoDateKey(u.createdAt);
-        const lastSeenMs = Math.max(toTimestampMs(u.lastActivityAt), toTimestampMs(u.lastLoginAt), toTimestampMs(u.updatedAt));
-
-        if (u.accountStatus === 'suspended') suspendedAccounts += 1;
-        else if (lastSeenMs > 0 && nowMs - lastSeenMs <= 30 * dayMs) activeUsers += 1;
-
-        if (createdKey === todayKey) newToday += 1;
-        if (createdMs > 0 && nowMs - createdMs <= 7 * dayMs) newThisWeek += 1;
-        if (createdMs > 0 && nowMs - createdMs <= 30 * dayMs) newThisMonth += 1;
-
-        if (u.emailVerified) verifiedEmailUsers += 1;
-        if (u.authProvider === 'password') passwordUsers += 1;
-        else googleUsers += 1;
-
-        roleCounts[u.role] = (roleCounts[u.role] || 0) + 1;
-        if (createdKey) {
-          regByDay.set(createdKey, (regByDay.get(createdKey) || 0) + 1);
-        }
-      }
 
       // Combine Firestore security events with server-captured telemetry
       const allSecEvents: SecurityEvent[] = [
@@ -562,12 +694,11 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
       const rateLimitViolations = allSecEvents.filter((e) => e.eventType === 'rate_limit_violation').length;
       const deniedAdminAttempts = allSecEvents.filter((e) => e.eventType === 'admin_access_denied').length;
 
-      // 14-day series for charts
-      const registrationSeries: Array<{ date: string; count: number }> = [];
+      const nowMs = Date.now();
+      const dayMs = 24 * 60 * 60 * 1000;
       const loginMap = new Map<string, { success: number; failed: number }>();
       for (let i = 13; i >= 0; i--) {
         const key = new Date(nowMs - i * dayMs).toISOString().slice(0, 10);
-        registrationSeries.push({ date: key.slice(5), count: regByDay.get(key) || 0 });
         loginMap.set(key, { success: 0, failed: 0 });
       }
       for (const e of allSecEvents) {
@@ -606,18 +737,45 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
       const successfulSyncs = sync.logs.filter((l) => l.ok).length;
       const failedSyncs = sync.failedSyncCount;
 
+      const profilesAvailable = Boolean(fsUsersResult && fsUsersResult.ok);
+      const profileSnap = fsUsersResult && fsUsersResult.ok ? fsUsersResult.snap : null;
+      const stats = profileSnap ? computeFirestoreProfileStats(profileSnap.docs, nowMs) : null;
+
       const metrics: AdminDashboardMetrics = {
-        totalUsers: users.length,
-        activeUsers,
-        newToday,
-        newThisWeek,
-        newThisMonth,
-        verifiedEmailUsers,
-        googleUsers,
-        passwordUsers,
+        totalUsers: stats ? stats.totalRegisteredProfiles : null,
+        activeUsers: stats ? stats.activeProfiles : null,
+        newToday: stats ? stats.newToday : null,
+        newThisWeek: stats ? stats.newLast7Days : null,
+        newThisMonth: stats ? stats.newLast30Days : null,
+        verifiedEmailUsers: stats ? stats.verifiedEmailProfiles : null,
+        unverifiedEmailUsers: stats ? stats.unverifiedEmailProfiles : null,
+        unknownVerificationProfiles: stats ? stats.unknownVerificationProfiles : null,
+        googleUsers: stats ? stats.googleProfiles : null,
+        passwordUsers: stats ? stats.passwordProfiles : null,
+        otherProviderUsers: stats ? stats.otherProviderProfiles : null,
+        unknownProviderProfiles: stats ? stats.unknownProviderProfiles : null,
+        multiProviderUsers: null,
+        disabledAccounts: stats ? stats.suspendedProfiles : null,
+        enabledAccounts: stats ? stats.enabledProfiles : null,
         activeSessions: activeSessionDigests.size,
         failedLoginAttempts,
-        suspendedAccounts,
+        suspendedAccounts: stats ? stats.suspendedProfiles : null,
+        firestoreUserDocCount: stats ? stats.totalRegisteredProfiles : null,
+        discrepancy: null,
+        incompleteProfilesCount: stats ? stats.incompleteProfilesCount : null,
+        missingCreatedAtCount: stats ? stats.missingCreatedAtCount : null,
+        statsIncomplete: stats ? stats.statsIncomplete : false,
+        authListingAvailable: false,
+        userStatsAvailable: profilesAvailable,
+        userStatsError:
+          fsUsersResult && !fsUsersResult.ok
+            ? `Unable to load Firestore profile statistics: ${fsUsersResult.error}`
+            : canReadUsers
+              ? null
+              : 'Restricted exclusively to the two authorised Super Administrators.',
+        userStatsSource: profilesAvailable ? 'firestore_profiles' : 'unavailable',
+        userStatsLastSyncedAt: profileSnap ? profileSnap.lastSyncedAt : null,
+        userStatsCached: Boolean(profileSnap?.cached),
         totalRecruitments: mergedRecs.size,
         activeRecruitments,
         expiredRecruitments,
@@ -626,13 +784,9 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
         failedSyncs,
         rateLimitViolations,
         deniedAdminAttempts,
-        registrationSeries,
+        registrationSeries: stats ? stats.registrationSeries : [],
         loginActivitySeries,
-        roleBreakdown: (Object.entries(roleCounts) as Array<[UserRole, number]>).map(([role, count]) => ({
-          role,
-          label: ROLE_LABELS[role],
-          count,
-        })),
+        roleBreakdown: stats ? stats.roleBreakdown : [],
         generatedAt: new Date().toISOString(),
       };
 
@@ -643,9 +797,50 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
     }
   });
 
-  // 3. Searchable, filterable, sortable, paginated User Directory
-  app.get('/api/admin/users', requireAdmin, requirePermission('viewUsers'), async (req, res) => {
+  // 2b. Dedicated User Overview (Starter Tier: Firestore registered profiles, Super Admin Allowlist ONLY)
+  app.get('/api/admin/users/overview', requireAdmin, requireSuperAdmin, async (req, res) => {
     const auth = getCaller(req);
+    const forceRefresh = req.query.refresh === '1';
+
+    try {
+      const snap = await loadFirestoreProfilesCached(projectId, databaseId, auth.token, forceRefresh);
+      const stats = computeFirestoreProfileStats(snap.docs);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        firebaseAuthCount: null,
+        firestoreUserDocCount: stats.totalRegisteredProfiles,
+        discrepancy: null,
+        stats,
+        authListingAvailable: false,
+        source: 'firestore_profiles',
+        statsIncomplete: stats.statsIncomplete,
+        incompleteProfilesCount: stats.incompleteProfilesCount,
+        missingCreatedAtCount: stats.missingCreatedAtCount,
+        note: 'Showing registered Firestore profile records (Free Starter Tier). Direct Firebase Authentication account listing requires Blaze/IAM.',
+        lastSyncedAt: snap.lastSyncedAt,
+        cached: snap.cached,
+        cacheAgeSeconds: snap.cacheAgeSeconds,
+      });
+    } catch (err) {
+      res.status(503).json({
+        error: 'Unable to load user profile statistics',
+        detail: err instanceof Error ? err.message : 'Firestore profile read failed.',
+        firebaseAuthCount: null,
+        firestoreUserDocCount: null,
+        discrepancy: null,
+        authListingAvailable: false,
+        source: 'unavailable',
+        lastSyncedAt: null,
+        cached: false,
+      });
+    }
+  });
+
+  // 3. Searchable, filterable, sortable, paginated Registered Profile Directory (Super Admin ONLY)
+  app.get('/api/admin/users', requireAdmin, requireSuperAdmin, async (req, res) => {
+    const auth = getCaller(req);
+    const forceRefresh = req.query.refresh === '1';
+
     try {
       const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
       const roleFilter = typeof req.query.role === 'string' ? req.query.role.trim() : '';
@@ -658,12 +853,14 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
       const page = Math.max(1, Number(req.query.page) || 1);
       const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 25));
 
-      const rawUsers = await listFirestoreCollectionRest(projectId, databaseId, auth.token, 'users', 500);
-      let users = rawUsers.map((u) => projectUserRecord(u));
+      const snap = await loadFirestoreProfilesCached(projectId, databaseId, auth.token, forceRefresh);
+      const stats = computeFirestoreProfileStats(snap.docs);
+
+      let users = snap.docs.map((doc) => projectUserRecord(doc));
 
       if (q) {
         users = users.filter((u) =>
-          [u.uid, u.displayName, u.email, u.state, u.highestQualification, u.role]
+          [u.uid, u.displayName, u.email, u.state, u.highestQualification, u.role, u.authProvider]
             .filter(Boolean)
             .some((v) => String(v).toLowerCase().includes(q))
         );
@@ -672,15 +869,23 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
         users = users.filter((u) => u.role === roleFilter);
       }
       if (statusFilter && statusFilter !== 'all') {
-        users = users.filter((u) => u.accountStatus === statusFilter);
+        if (statusFilter === 'disabled' || statusFilter === 'suspended') {
+          users = users.filter((u) => u.accountStatus === 'suspended');
+        } else if (statusFilter === 'enabled' || statusFilter === 'active') {
+          users = users.filter((u) => u.accountStatus === 'active');
+        }
       }
       if (providerFilter && providerFilter !== 'all') {
-        users = users.filter((u) => u.authProvider === providerFilter);
+        if (providerFilter === 'other') {
+          users = users.filter((u) => u.providerUnavailable || u.authProvider === 'other');
+        } else {
+          users = users.filter((u) => !u.providerUnavailable && u.authProvider === providerFilter);
+        }
       }
       if (verifiedFilter === 'true') {
-        users = users.filter((u) => u.emailVerified);
+        users = users.filter((u) => !u.emailVerificationUnavailable && u.emailVerified);
       } else if (verifiedFilter === 'false') {
-        users = users.filter((u) => !u.emailVerified);
+        users = users.filter((u) => !u.emailVerificationUnavailable && !u.emailVerified);
       }
       if (/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) {
         users = users.filter((u) => {
@@ -704,89 +909,93 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
       const start = (page - 1) * pageSize;
       const items = users.slice(start, start + pageSize);
 
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         items,
         total,
+        firebaseAuthTotal: null,
+        firestoreUserDocCount: stats.totalRegisteredProfiles,
+        discrepancy: null,
+        statsIncomplete: stats.statsIncomplete,
+        incompleteProfilesCount: stats.incompleteProfilesCount,
+        missingCreatedAtCount: stats.missingCreatedAtCount,
         page,
         pageSize,
         totalPages: Math.max(1, Math.ceil(total / pageSize)),
         firebaseConnected: true,
         authListingAvailable: false,
-        dataSource: 'firestore_live',
-        lastSyncedAt: new Date().toISOString(),
+        dataSource: 'firestore_profiles',
+        cached: snap.cached,
+        cacheAgeSeconds: snap.cacheAgeSeconds,
+        lastSyncedAt: snap.lastSyncedAt,
       });
     } catch (err) {
-      console.error('Admin users list error:', err);
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to load user directory.' });
+      res.status(503).json({
+        error: 'Unable to load user directory',
+        detail: err instanceof Error ? err.message : 'Unable to query Firestore user profiles.',
+        authListingAvailable: false,
+        firebaseConnected: false,
+        firestoreUserDocCount: null,
+        dataSource: 'unavailable',
+        lastSyncedAt: null,
+      });
     }
   });
 
-  // 3b. Dedicated Live User Statistics Endpoint
-  app.get('/api/admin/users/stats', requireAdmin, requirePermission('viewUsers'), async (req, res) => {
+  // 3b. Dedicated Live Registered Profile Statistics Endpoint (Starter Tier, Super Admin ONLY)
+  app.get('/api/admin/users/stats', requireAdmin, requireSuperAdmin, async (req, res) => {
     const auth = getCaller(req);
+    const forceRefresh = req.query.refresh === '1';
     try {
-      const rawUsers = await listFirestoreCollectionRest(projectId, databaseId, auth.token, 'users', 500);
-      const users = rawUsers.map((u) => projectUserRecord(u));
-      const nowMs = Date.now();
-      const dayMs = 24 * 60 * 60 * 1000;
-      const todayKey = new Date(nowMs).toISOString().slice(0, 10);
-
-      let activeUsers = 0;
-      let verifiedEmailUsers = 0;
-      let unverifiedEmailUsers = 0;
-      let googleUsers = 0;
-      let passwordUsers = 0;
-      let suspendedAccounts = 0;
-      let newToday = 0;
-      let newThisWeek = 0;
-      let newThisMonth = 0;
-
-      for (const u of users) {
-        const createdMs = toTimestampMs(u.createdAt);
-        const createdKey = toIsoDateKey(u.createdAt);
-        const lastSeenMs = Math.max(
-          toTimestampMs(u.lastActivityAt),
-          toTimestampMs(u.lastLoginAt),
-          toTimestampMs(u.updatedAt)
-        );
-        if (u.accountStatus === 'suspended') suspendedAccounts += 1;
-        else if (lastSeenMs > 0 && nowMs - lastSeenMs <= 30 * dayMs) activeUsers += 1;
-
-        if (u.emailVerified) verifiedEmailUsers += 1;
-        else unverifiedEmailUsers += 1;
-
-        if (u.authProvider === 'password') passwordUsers += 1;
-        else googleUsers += 1;
-
-        if (createdKey === todayKey) newToday += 1;
-        if (createdMs > 0 && nowMs - createdMs <= 7 * dayMs) newThisWeek += 1;
-        if (createdMs > 0 && nowMs - createdMs <= 30 * dayMs) newThisMonth += 1;
-      }
-
+      const snap = await loadFirestoreProfilesCached(projectId, databaseId, auth.token, forceRefresh);
+      const stats = computeFirestoreProfileStats(snap.docs);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
-        totalUsers: users.length,
-        activeUsers,
-        verifiedEmailUsers,
-        unverifiedEmailUsers,
-        googleUsers,
-        passwordUsers,
-        suspendedAccounts,
-        newToday,
-        newThisWeek,
-        newThisMonth,
+        totalUsers: stats.totalRegisteredProfiles,
+        activeUsers: stats.activeProfiles,
+        verifiedEmailUsers: stats.verifiedEmailProfiles,
+        unverifiedEmailUsers: stats.unverifiedEmailProfiles,
+        unknownVerificationProfiles: stats.unknownVerificationProfiles,
+        googleUsers: stats.googleProfiles,
+        passwordUsers: stats.passwordProfiles,
+        otherProviderUsers: stats.otherProviderProfiles,
+        unknownProviderProfiles: stats.unknownProviderProfiles,
+        multiProviderUsers: null,
+        disabledAccounts: stats.suspendedProfiles,
+        enabledAccounts: stats.enabledProfiles,
+        suspendedAccounts: stats.suspendedProfiles,
+        newToday: stats.newToday,
+        newThisWeek: stats.newLast7Days,
+        newThisMonth: stats.newLast30Days,
         activeSessions: activeSessionDigests.size,
+        firestoreUserDocCount: stats.totalRegisteredProfiles,
+        firebaseAuthCount: null,
+        discrepancy: null,
+        incompleteProfilesCount: stats.incompleteProfilesCount,
+        missingCreatedAtCount: stats.missingCreatedAtCount,
+        statsIncomplete: stats.statsIncomplete,
         firebaseConnected: true,
         authListingAvailable: false,
-        dataSource: 'firestore_live',
-        lastSyncedAt: new Date().toISOString(),
+        dataSource: 'firestore_profiles',
+        cached: snap.cached,
+        cacheAgeSeconds: snap.cacheAgeSeconds,
+        lastSyncedAt: snap.lastSyncedAt,
       });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to fetch user statistics.' });
+      res.status(503).json({
+        error: 'Unable to load user profile statistics',
+        detail: err instanceof Error ? err.message : 'Unable to query Firestore user profiles.',
+        firebaseConnected: false,
+        authListingAvailable: false,
+        firestoreUserDocCount: null,
+        dataSource: 'unavailable',
+        lastSyncedAt: null,
+      });
     }
   });
 
-  // 4. Permitted CSV Export (formula-neutralized + audit logged)
-  app.get('/api/admin/users/export', requireAdmin, requirePermission('exportUserData'), async (req, res) => {
+  // 4. Permitted CSV Export (formula-neutralized + audit logged; Super Admin ONLY)
+  app.get('/api/admin/users/export', requireAdmin, requireSuperAdmin, requirePermission('exportUserData'), async (req, res) => {
     const auth = getCaller(req);
     try {
       const rawUsers = await listFirestoreCollectionRest(projectId, databaseId, auth.token, 'users', 500);
@@ -846,8 +1055,8 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
     }
   });
 
-  // 5. Individual User Profile Inspection (audit logged!)
-  app.get('/api/admin/users/:uid', requireAdmin, requirePermission('viewUsers'), async (req, res) => {
+  // 5. Individual User Profile Inspection (audit logged; Super Admin ONLY)
+  app.get('/api/admin/users/:uid', requireAdmin, requireSuperAdmin, requirePermission('viewUsers'), async (req, res) => {
     const auth = getCaller(req);
     const uid = String(req.params.uid || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
@@ -902,7 +1111,7 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
     reason: z.string().trim().min(4).max(400),
   });
 
-  app.post('/api/admin/users/:uid/status', requireAdmin, requirePermission('manageAccountStatus'), async (req, res) => {
+  app.post('/api/admin/users/:uid/status', requireAdmin, requireSuperAdmin, requirePermission('manageAccountStatus'), async (req, res) => {
     const auth = getCaller(req);
     const uid = String(req.params.uid || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
@@ -960,7 +1169,17 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
         summary: `${parsed.data.status === 'suspended' ? 'Account suspended' : 'Account reactivated'} by ${auth.email}: ${parsed.data.reason}`,
       }).catch(() => undefined);
 
-      res.json({ ok: true, uid, status: parsed.data.status });
+      // Free Starter Tier mode: account suspension is enforced via Firestore accountStatus
+      // (checked by AuthContext sign-in guard, firestore.rules, and server API middleware).
+      // Firebase Auth disable/enable (auth.updateUser) requires Blaze/IAM and is intentionally omitted.
+      invalidateProfileStatsCache();
+      res.json({
+        ok: true,
+        uid,
+        status: parsed.data.status,
+        authStatusSynced: false,
+        suspensionMode: 'firestore_profile',
+      });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to update account status.' });
     }
@@ -972,7 +1191,7 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
     reason: z.string().trim().min(3).max(400).optional(),
   });
 
-  app.post('/api/admin/users/:uid/role', requireAdmin, requirePermission('manageRoles'), async (req, res) => {
+  app.post('/api/admin/users/:uid/role', requireAdmin, requireSuperAdmin, requirePermission('manageRoles'), async (req, res) => {
     const auth = getCaller(req);
     if (!auth.isSuperAdmin) {
       res.status(403).json({ error: 'Only authorised Super Administrators may manage roles.' });
@@ -1071,14 +1290,15 @@ export function registerAdminRoutes(app: express.Express, opts: AdminApiOptions)
         summary: `Role updated to ${ROLE_LABELS[nextRole]} by ${auth.email}`,
       }).catch(() => undefined);
 
+      invalidateProfileStatsCache();
       res.json({ ok: true, uid, role: nextRole });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to update user role.' });
     }
   });
 
-  // 8. Secure password-reset initiation (never exposes passwords or tokens)
-  app.post('/api/admin/users/:uid/password-reset', requireAdmin, requirePermission('manageAccountStatus'), async (req, res) => {
+  // 8. Secure password-reset initiation (never exposes passwords or tokens; Super Admin ONLY)
+  app.post('/api/admin/users/:uid/password-reset', requireAdmin, requireSuperAdmin, requirePermission('manageAccountStatus'), async (req, res) => {
     const auth = getCaller(req);
     const uid = String(req.params.uid || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {

@@ -101,6 +101,14 @@ service cloud.firestore {
       );
     }
 
+    function tokenAuthProvider() {
+      return request.auth.token.firebase.sign_in_provider == 'google.com'
+        ? 'google.com'
+        : request.auth.token.firebase.sign_in_provider == 'password'
+          ? 'password'
+          : 'other';
+    }
+
     // ===============================================================
     // Entity Validation Blueprints
     // ===============================================================
@@ -293,9 +301,62 @@ service cloud.firestore {
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
         && data.body is string && data.body.size() >= 2 && data.body.size() <= 500
         && data.type is string && data.type.size() <= 40
+        && isOptionalString(data, 'category', 40)
         && isOptionalString(data, 'linkRecId', 128)
+        && isOptionalString(data, 'orgName', 160)
+        && isOptionalStringList(data, 'matchedProfileNames', 10)
+        && isOptionalString(data, 'matchReason', 240)
+        && isOptionalString(data, 'deadline', 40)
+        && isOptionalBool(data, 'missed')
+        && isOptionalString(data, 'publishedAt', 40)
         && data.isRead is bool
         && data.createdAt is timestamp;
+    }
+
+    function isValidJobAlertProfile(data, userId, profileId) {
+      return data.id == profileId
+        && isValidId(profileId)
+        && data.userId == userId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.enabled is bool
+        && isOptionalStringList(data, 'careerFields', 15)
+        && isOptionalStringList(data, 'targetRoles', 25)
+        && isOptionalStringList(data, 'includeKeywords', 25)
+        && isOptionalStringList(data, 'excludeRoles', 20)
+        && isOptionalStringList(data, 'sectors', 15)
+        && isOptionalString(data, 'qualification', 80)
+        && isOptionalNumber(data, 'experienceMax', 0, 60)
+        && data.allIndia is bool
+        && isOptionalStringList(data, 'preferredStates', 36)
+        && isOptionalStringList(data, 'preferredCities', 25)
+        && data.remoteAllowed is bool
+        && data.createdVia in ['guided', 'ai_assisted']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationPrefs(data, userId, prefId) {
+      return prefId == 'settings'
+        && data.userId == userId
+        && data.masterEnabled is bool
+        && data.pushOptIn is bool
+        && data.quietHoursEnabled is bool
+        && isOptionalString(data, 'quietHoursStart', 10)
+        && isOptionalString(data, 'quietHoursEnd', 10)
+        && data.categories is map
+        && data.categories.keys().hasOnly([
+          'new_matching_jobs',
+          'urgent_deadlines',
+          'deadline_extensions',
+          'missed_opportunities',
+          'admit_cards',
+          'answer_keys',
+          'results',
+          'interviews',
+          'application_updates',
+          'platform_announcements'
+        ])
+        && data.updatedAt is timestamp;
     }
 
     function isValidPrepAttempt(data, userId) {
@@ -441,19 +502,31 @@ service cloud.firestore {
     // ===============================================================
 
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isOperationalAdmin());
-      allow list: if isOperationalAdmin();
+      // Strictly least-privilege: only profile owner or exact two-account Super Admin allowlist.
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
 
       allow create: if isValidId(userId)
         && isOwner(userId)
         && isSignedIn()
         && isValidUserProfile(incoming())
+        && incoming().keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'role', 'dob', 'nationality', 'state',
+          'category', 'highestQualification', 'stream', 'marksPercent', 'experienceYears',
+          'skills', 'preferredLocations', 'preferredCategories', 'notifyEmail', 'notifyInApp',
+          'authProvider', 'emailVerified', 'accountStatus', 'lastLoginAt', 'lastActivityAt',
+          'creationSource', 'profileCompletion', 'savedJobCount', 'applicationCount',
+          'createdAt', 'updatedAt'
+        ])
         && incoming().uid == userId
         && request.auth.token.email is string
         && incoming().email.lower() == request.auth.token.email.lower()
         && (incoming().role == 'candidate' || (isBootstrappedAdmin() && incoming().role == 'super_admin'))
+        && (!('authProvider' in incoming()) || incoming().authProvider == tokenAuthProvider())
         && (!('emailVerified' in incoming()) || incoming().emailVerified == (request.auth.token.email_verified == true))
         && (!('accountStatus' in incoming()) || incoming().accountStatus == 'active')
+        && (!('savedJobCount' in incoming()) || incoming().savedJobCount == 0)
+        && (!('applicationCount' in incoming()) || incoming().applicationCount == 0)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -464,11 +537,12 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Tier 1: Owner updates only voluntary profile & activity fields (no role/status/email tampering; emailVerified bound strictly to auth token)
+          // Tier 1: Owner updates only voluntary profile & activity fields (never role, status, email, authProvider, or creationSource)
           (
             isOwner(userId)
             && incoming().email == existing().email
             && incoming().role == existing().role
+            && (!('authProvider' in existing()) || incoming().authProvider == existing().authProvider)
             && (!('emailVerified' in incoming()) || incoming().emailVerified == (request.auth.token.email_verified == true))
             && (!('accountStatus' in existing()) || incoming().accountStatus == existing().accountStatus)
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -480,21 +554,13 @@ service cloud.firestore {
               'updatedAt'
             ])
           )
-          // Tier 2: Operational admin (admin/super_admin) may suspend/reactivate accounts (never Super Admins)
-          || (
-            isOperationalAdmin()
-            && !isAllowlistedSuperAdminEmail(existing().email)
-            && incoming().role == existing().role
-            && incoming().email == existing().email
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'accountStatus', 'suspensionReason', 'suspendedAt', 'suspendedBy', 'updatedAt'
-            ])
-          )
-          // Tier 3: Only the two exact Super Admins may change roles (and never grant super_admin to anyone else)
+          // Tier 2: Only the two exact Super Admins may suspend/reactivate or change roles
+          // (never create extra super_admins and never demote/suspend the two allowlisted Super Admins)
           || (
             isSuperAdmin()
+            && incoming().email == existing().email
             && (incoming().role != 'super_admin' || isAllowlistedSuperAdminEmail(existing().email))
-            && (!isAllowlistedSuperAdminEmail(existing().email) || incoming().role == 'super_admin')
+            && (!isAllowlistedSuperAdminEmail(existing().email) || (incoming().role == 'super_admin' && (!('accountStatus' in incoming()) || incoming().accountStatus == 'active')))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'role', 'accountStatus', 'suspensionReason', 'suspendedAt', 'suspendedBy', 'updatedAt'
             ])
@@ -506,8 +572,8 @@ service cloud.firestore {
       );
 
       match /savedJobs/{recId} {
-        allow get: if isValidId(userId) && isValidId(recId) && (isOwner(userId) || isOperationalAdmin());
-        allow list: if isOwner(userId) || isOperationalAdmin();
+        allow get: if isValidId(userId) && isValidId(recId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isOwner(userId) || isSuperAdmin();
         allow create: if isValidId(userId) && isValidId(recId)
           && isOwner(userId) && isVerified()
           && isValidSavedJob(incoming(), userId)
@@ -524,8 +590,8 @@ service cloud.firestore {
       }
 
       match /applications/{appId} {
-        allow get: if isValidId(userId) && isValidId(appId) && (isOwner(userId) || isOperationalAdmin());
-        allow list: if isOwner(userId) || isOperationalAdmin();
+        allow get: if isValidId(userId) && isValidId(appId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isOwner(userId) || isSuperAdmin();
         allow create: if isValidId(userId) && isValidId(appId)
           && isOwner(userId) && isVerified()
           && isValidApplication(incoming(), userId)
@@ -544,10 +610,10 @@ service cloud.firestore {
       }
 
       match /notifications/{notifId} {
-        allow get: if isValidId(userId) && isValidId(notifId) && (isOwner(userId) || isOperationalAdmin());
-        allow list: if isOwner(userId) || isOperationalAdmin();
+        allow get: if isValidId(userId) && isValidId(notifId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isOwner(userId) || isSuperAdmin();
         allow create: if isValidId(userId) && isValidId(notifId)
-          && isVerified() && (isOwner(userId) || isOperationalAdmin())
+          && isVerified() && (isOwner(userId) || isSuperAdmin())
           && isValidNotification(incoming(), userId)
           && incoming().id == notifId
           && incoming().createdAt == request.time;
@@ -562,8 +628,8 @@ service cloud.firestore {
       }
 
       match /prepAttempts/{attemptId} {
-        allow get: if isValidId(userId) && isValidId(attemptId) && (isOwner(userId) || isOperationalAdmin());
-        allow list: if isOwner(userId) || isOperationalAdmin();
+        allow get: if isValidId(userId) && isValidId(attemptId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isOwner(userId) || isSuperAdmin();
         allow create: if isValidId(userId) && isValidId(attemptId)
           && isOwner(userId) && isVerified()
           && isValidPrepAttempt(incoming(), userId)
@@ -574,8 +640,8 @@ service cloud.firestore {
       }
 
       match /devices/{deviceId} {
-        allow get: if isValidId(userId) && isValidId(deviceId) && (isOwner(userId) || isOperationalAdmin());
-        allow list: if isOwner(userId) || isOperationalAdmin();
+        allow get: if isValidId(userId) && isValidId(deviceId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isOwner(userId) || isSuperAdmin();
         allow create: if isValidId(userId) && isValidId(deviceId)
           && isOwner(userId) && isVerified()
           && isValidDeviceRegistration(incoming(), userId, deviceId)
@@ -588,11 +654,44 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow delete: if isValidId(userId) && isValidId(deviceId) && isOwner(userId);
       }
+
+      match /alertProfiles/{profileId} {
+        allow get: if isValidId(userId) && isValidId(profileId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isOwner(userId) || isSuperAdmin();
+        allow create: if isValidId(userId) && isValidId(profileId)
+          && isOwner(userId) && isVerified()
+          && isValidJobAlertProfile(incoming(), userId, profileId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(profileId)
+          && isOwner(userId) && isVerified()
+          && isValidJobAlertProfile(incoming(), userId, profileId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(profileId) && isOwner(userId);
+      }
+
+      match /notificationPrefs/{prefId} {
+        allow get: if isValidId(userId) && isValidId(prefId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isOwner(userId) || isSuperAdmin();
+        allow create: if isValidId(userId) && isValidId(prefId)
+          && isOwner(userId) && isVerified()
+          && isValidNotificationPrefs(incoming(), userId, prefId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(prefId)
+          && isOwner(userId) && isVerified()
+          && isValidNotificationPrefs(incoming(), userId, prefId)
+          && incoming().userId == existing().userId
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
+      }
     }
 
     match /admins/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isOperationalAdmin();
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
       allow create: if isValidId(userId) && isSuperAdmin()
         && isValidAdminRecord(incoming())
         && incoming().uid == userId
@@ -765,8 +864,8 @@ service cloud.firestore {
     }
 
     match /appReleases/{releaseId} {
-      allow get: if isValidId(releaseId) && (existing().status == 'published' || isOperationalAdmin());
-      allow list: if existing().status == 'published' || isOperationalAdmin();
+      allow get: if isValidId(releaseId) && (isBootstrappedAdmin() || isOperationalAdmin() || existing().status == 'published');
+      allow list: if isBootstrappedAdmin() || isOperationalAdmin() || existing().status == 'published';
       allow create: if isValidId(releaseId) && isSuperAdmin()
         && isValidAppRelease(incoming())
         && incoming().id == releaseId
@@ -783,8 +882,8 @@ service cloud.firestore {
     }
 
     match /announcements/{announcementId} {
-      allow get: if isValidId(announcementId) && (existing().active == true || isOperationalAdmin());
-      allow list: if existing().active == true || isOperationalAdmin();
+      allow get: if isValidId(announcementId) && (isBootstrappedAdmin() || isOperationalAdmin() || existing().active == true);
+      allow list: if isBootstrappedAdmin() || isOperationalAdmin() || existing().active == true;
       allow create: if isValidId(announcementId) && isOperationalAdmin()
         && isValidAnnouncement(incoming())
         && incoming().id == announcementId
@@ -799,8 +898,8 @@ service cloud.firestore {
     }
 
     match /notificationCampaigns/{campaignId} {
-      allow get: if isValidId(campaignId) && isOperationalAdmin();
-      allow list: if isOperationalAdmin();
+      allow get: if isValidId(campaignId) && (isBootstrappedAdmin() || isOperationalAdmin());
+      allow list: if isBootstrappedAdmin() || isOperationalAdmin();
       allow create: if isValidId(campaignId) && isOperationalAdmin()
         && isValidNotificationCampaign(incoming())
         && incoming().id == campaignId

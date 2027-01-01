@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeft,
   Calendar,
+  CalendarCheck2,
   CalendarPlus,
   CheckCircle2,
   ExternalLink,
@@ -57,6 +58,7 @@ import { AdminRolesSection } from '../components/admin/AdminRolesSection';
 import { AdminAuditSection } from '../components/admin/AdminAuditSection';
 import { AdminIssuesSection } from '../components/admin/AdminIssuesSection';
 import { AdminPlatformSection } from '../components/admin/AdminPlatformSection';
+import { AdminExamCalendarSection } from '../components/admin/AdminExamCalendarSection';
 import type {
   AdminDashboardMetrics,
   AdminUserDetail,
@@ -90,6 +92,7 @@ type AdminTab =
   | 'recruitments'
   | 'ai_extract'
   | 'exams'
+  | 'exam_calendar'
   | 'sources'
   | 'releases'
   | 'announcements'
@@ -123,6 +126,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
   const [dirTotalPages, setDirTotalPages] = useState(1);
   const [dirLoading, setDirLoading] = useState(false);
   const [userStats, setUserStats] = useState<AdminUserStatsSummary | null>(null);
+  const [userStatsError, setUserStatsError] = useState<string | null>(null);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [staffUsers, setStaffUsers] = useState<AdminUserRecord[]>([]);
@@ -246,22 +250,40 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
   const authFetch = useCallback(
     async (input: string, init?: RequestInit): Promise<Response> => {
       if (!user) throw new Error('Sign in required.');
-      const idToken = await user.getIdToken();
-      const headers = new Headers(init?.headers || {});
-      headers.set('Authorization', `Bearer ${idToken}`);
-      if (init?.body && !headers.has('Content-Type')) {
-        headers.set('Content-Type', 'application/json');
+      const runWithToken = async (forceRefresh: boolean) => {
+        const idToken = await user.getIdToken(forceRefresh);
+        const headers = new Headers(init?.headers || {});
+        headers.set('Authorization', `Bearer ${idToken}`);
+        if (init?.body && !headers.has('Content-Type')) {
+          headers.set('Content-Type', 'application/json');
+        }
+        return fetch(input, { ...init, headers });
+      };
+      const first = await runWithToken(false);
+      // Retry once with a freshly minted ID token if session/claim cache is stale
+      if (first.status === 401 || first.status === 403) {
+        return runWithToken(true);
       }
-      return fetch(input, { ...init, headers });
+      return first;
     },
     [user]
   );
 
-  const loadMetrics = useCallback(async () => {
+  const handlePlatformSuccess = useCallback((m: string) => {
+    setErrorMsg('');
+    setMessage(m);
+  }, []);
+
+  const handlePlatformError = useCallback((m: string) => {
+    setMessage('');
+    setErrorMsg(m);
+  }, []);
+
+  const loadMetrics = useCallback(async (forceRefresh = false) => {
     if (!user || !isAdmin) return;
     setMetricsLoading(true);
     try {
-      const res = await authFetch('/api/admin/dashboard');
+      const res = await authFetch(`/api/admin/dashboard${forceRefresh ? '?refresh=1' : ''}`);
       if (res.ok) {
         setMetrics((await res.json()) as AdminDashboardMetrics);
       }
@@ -272,17 +294,24 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
     }
   }, [authFetch, isAdmin, user]);
 
-  const loadUserStats = useCallback(async () => {
+  const loadUserStats = useCallback(async (forceRefresh = false) => {
     if (!user || !adminPermissions.viewUsers) return;
     try {
-      const res = await authFetch('/api/admin/users/stats');
+      const res = await authFetch(`/api/admin/users/stats${forceRefresh ? '?refresh=1' : ''}`);
+      const data = await res.json();
       if (res.ok) {
-        const data = (await res.json()) as AdminUserStatsSummary;
-        setUserStats(data);
+        setUserStats(data as AdminUserStatsSummary);
+        setUserStatsError(null);
         if (data.lastSyncedAt) setLastSyncedAt(data.lastSyncedAt);
+      } else {
+        setUserStats(null);
+        setUserStatsError(
+          data.detail ? `${data.error || 'Unable to load user statistics'}: ${data.detail}` : data.error || 'Unable to load user statistics'
+        );
       }
     } catch {
-      // Non-fatal
+      setUserStats(null);
+      setUserStatsError('Unable to load user statistics');
     }
   }, [adminPermissions.viewUsers, authFetch, user]);
 
@@ -297,6 +326,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
       dateTo: string;
       sort: 'newest' | 'oldest';
       page: number;
+      refresh?: boolean;
     }) => {
       if (!user || !adminPermissions.viewUsers) return;
       setDirLoading(true);
@@ -306,6 +336,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
           pageSize: '25',
           sort: params.sort,
         });
+        if (params.refresh) qs.set('refresh', '1');
         if (params.q) qs.set('q', params.q);
         if (params.role && params.role !== 'all') qs.set('role', params.role);
         if (params.status && params.status !== 'all') qs.set('status', params.status);
@@ -316,13 +347,21 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
 
         const [res] = await Promise.all([
           authFetch(`/api/admin/users?${qs.toString()}`),
-          loadUserStats(),
+          loadUserStats(Boolean(params.refresh)),
         ]);
         const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Unable to load users.');
+        if (!res.ok) {
+          setDirUsers([]);
+          setDirTotal(0);
+          setUserStatsError(
+            data.detail ? `${data.error || 'Unable to load user statistics'}: ${data.detail}` : data.error || 'Unable to load user statistics'
+          );
+          return;
+        }
+        setUserStatsError(null);
         const items = (Array.isArray(data.items) ? data.items : []) as AdminUserRecord[];
         setDirUsers(items);
-        setDirTotal(Number(data.total || items.length));
+        setDirTotal(Number(data.total ?? items.length));
         setDirPage(Number(data.page || 1));
         setDirTotalPages(Number(data.totalPages || 1));
         if (typeof data.lastSyncedAt === 'string') setLastSyncedAt(data.lastSyncedAt);
@@ -339,7 +378,9 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
           setStaffUsers(items.filter((u) => u.role !== 'candidate'));
         }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to load user directory.');
+        setDirUsers([]);
+        setDirTotal(0);
+        setUserStatsError(err instanceof Error ? err.message : 'Unable to load user statistics');
       } finally {
         setDirLoading(false);
       }
@@ -619,7 +660,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Unable to update account status.');
-    void loadMetrics();
+    void loadMetrics(true);
+    void loadUserStats(true);
     void loadSecurityEvents();
     void loadAuditLogs();
   };
@@ -635,7 +677,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Unable to update user role.');
-    void loadMetrics();
+    void loadMetrics(true);
+    void loadUserStats(true);
     void loadSecurityEvents();
     void loadAuditLogs();
   };
@@ -1104,6 +1147,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
         { id: 'recruitments', label: `Recruitments (${recruitments.length})`, icon: FilePlus2, visible: adminPermissions.manageRecruitments },
         { id: 'ai_extract', label: 'AI Extraction', icon: Sparkles, visible: adminPermissions.manageRecruitments },
         { id: 'exams', label: 'Exams & Results', icon: Calendar, visible: adminPermissions.manageRecruitments },
+        { id: 'exam_calendar', label: 'Live Exam Monitor', icon: CalendarCheck2, visible: adminPermissions.manageRecruitments },
         { id: 'sources', label: `Sources (${sources.length})`, icon: Globe, visible: adminPermissions.manageSources },
       ],
     },
@@ -1125,6 +1169,20 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
     setMobileNavOpen(false);
     setMessage('');
     setErrorMsg('');
+    if (next === 'users' && adminPermissions.viewUsers) {
+      void loadDirectoryUsers({
+        q: '',
+        role: 'all',
+        status: 'all',
+        provider: 'all',
+        verified: 'all',
+        dateFrom: '',
+        dateTo: '',
+        sort: 'newest',
+        page: 1,
+        refresh: true,
+      });
+    }
   };
 
   return (
@@ -1277,7 +1335,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
             <AdminOverviewSection
               metrics={metrics}
               loading={metricsLoading}
-              onRefresh={() => void loadMetrics()}
+              onRefresh={() => void loadMetrics(true)}
               onInitDirectory={() => void handleInitDirectory()}
               initLoading={initLoading}
               onRunExpirySweep={() => void handleRunExpirySweep()}
@@ -1300,6 +1358,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
               loading={dirLoading}
               realtimeConnected={realtimeConnected}
               userStats={userStats}
+              userStatsError={userStatsError}
               lastSyncedAt={lastSyncedAt}
               isSuperAdmin={isSuperAdmin}
               canManageStatus={adminPermissions.manageAccountStatus}
@@ -1875,19 +1934,21 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({
             </div>
           )}
 
+          {tab === 'exam_calendar' && adminPermissions.manageRecruitments && (
+            <AdminExamCalendarSection
+              authFetch={authFetch}
+              onSuccessMessage={handlePlatformSuccess}
+              onErrorMessage={handlePlatformError}
+            />
+          )}
+
           {(tab === 'releases' || tab === 'announcements' || tab === 'notifications') && (
             <AdminPlatformSection
               mode={tab}
               isSuperAdmin={isSuperAdmin}
               authFetch={authFetch}
-              onSuccessMessage={(m) => {
-                setErrorMsg('');
-                setMessage(m);
-              }}
-              onErrorMessage={(m) => {
-                setMessage('');
-                setErrorMsg(m);
-              }}
+              onSuccessMessage={handlePlatformSuccess}
+              onErrorMessage={handlePlatformError}
               onRefreshAudit={() => {
                 if (adminPermissions.viewAuditLogs) void loadAuditLogs();
               }}

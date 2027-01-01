@@ -1,20 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BellRing,
   CheckCircle2,
+  Database,
+  Eye,
+  FileCheck2,
   Loader2,
   Megaphone,
   RefreshCw,
   RotateCcw,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   AndroidAppRelease,
   NotificationCampaign,
+  ReleaseDiagnostics,
   SyncManifest,
   WebsiteAnnouncement,
 } from '../../types/govcareer';
@@ -37,6 +44,53 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
+interface ApkValidationReport {
+  valid: boolean;
+  fileSha256: string;
+  fileSizeBytes: number;
+  manifest: {
+    packageName: string;
+    versionName: string;
+    versionCode: number;
+    minSdkVersion: number | null;
+    targetSdkVersion: number | null;
+    compileSdkVersion: number | null;
+  } | null;
+  signing: {
+    signingScheme: 'v3' | 'v2' | 'v1' | 'none';
+    certSha256: string;
+    subject: string;
+    issuer: string;
+    validFrom: string | null;
+    validTo: string | null;
+    isDebugSigned: boolean;
+  };
+  existingHighestVersionCode: number;
+  expectedPackageId: string;
+  certPinConfigured: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+function sdkToLabel(minSdk: number | null | undefined): string {
+  const map: Record<number, string> = {
+    24: 'Android 7.0+',
+    25: 'Android 7.1+',
+    26: 'Android 8.0+',
+    27: 'Android 8.1+',
+    28: 'Android 9+',
+    29: 'Android 10+',
+    30: 'Android 11+',
+    31: 'Android 12+',
+    33: 'Android 13+',
+    34: 'Android 14+',
+    35: 'Android 15+',
+  };
+  if (minSdk && map[minSdk]) return `${map[minSdk]} (API ${minSdk}+)`;
+  if (minSdk) return `Android (API ${minSdk}+)`;
+  return 'Android 8.0+ (API 26+)';
+}
+
 export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
   mode,
   isSuperAdmin,
@@ -47,10 +101,15 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
 }) => {
   const [manifest, setManifest] = useState<SyncManifest | null>(null);
   const [releases, setReleases] = useState<AndroidAppRelease[]>([]);
+  const [diagnostics, setDiagnostics] = useState<ReleaseDiagnostics | null>(null);
   const [announcements, setAnnouncements] = useState<WebsiteAnnouncement[]>([]);
   const [campaigns, setCampaigns] = useState<NotificationCampaign[]>([]);
   const [fcmConfigured, setFcmConfigured] = useState(false);
   const [loading, setLoading] = useState(false);
+  const onErrorRef = useRef(onErrorMessage);
+  useEffect(() => {
+    onErrorRef.current = onErrorMessage;
+  }, [onErrorMessage]);
 
   // APK upload state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -62,8 +121,18 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
   const [supportedAndroid, setSupportedAndroid] = useState('Android 8.0+ (API 26+)');
   const [signingCertSha256, setSigningCertSha256] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
+  const [validating, setValidating] = useState(false);
+  const [validationReport, setValidationReport] = useState<ApkValidationReport | null>(null);
   const [uploading, setUploading] = useState(false);
   const [actionId, setActionId] = useState<string | null>(null);
+
+  // Release preview & policy modal state
+  const [previewRelease, setPreviewRelease] = useState<AndroidAppRelease | null>(null);
+  const [policyRelease, setPolicyRelease] = useState<AndroidAppRelease | null>(null);
+  const [policyMandatory, setPolicyMandatory] = useState(false);
+  const [policyMinCode, setPolicyMinCode] = useState('1');
+  const [policyNotes, setPolicyNotes] = useState('');
+  const [savingPolicy, setSavingPolicy] = useState(false);
 
   // Announcement form state
   const [annTitle, setAnnTitle] = useState('');
@@ -93,34 +162,90 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
 
       if (mode === 'releases') {
         const res = await authFetch('/api/admin/releases');
-        if (res.ok) {
-          const data = await res.json();
-          setReleases(Array.isArray(data.items) ? (data.items as AndroidAppRelease[]) : []);
+        const data = await res.json().catch(() => ({}));
+        if (data.diagnostics) {
+          setDiagnostics(data.diagnostics as ReleaseDiagnostics);
         }
+        if (!res.ok) {
+          throw new Error(data.error || `Unable to load Android APK releases (HTTP ${res.status}).`);
+        }
+        setReleases(Array.isArray(data.items) ? (data.items as AndroidAppRelease[]) : []);
       } else if (mode === 'announcements') {
         const res = await authFetch('/api/admin/announcements');
-        if (res.ok) {
-          const data = await res.json();
-          setAnnouncements(Array.isArray(data.items) ? (data.items as WebsiteAnnouncement[]) : []);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Unable to load announcements (HTTP ${res.status}).`);
         }
+        setAnnouncements(Array.isArray(data.items) ? (data.items as WebsiteAnnouncement[]) : []);
       } else if (mode === 'notifications') {
         const res = await authFetch('/api/admin/notifications/campaigns');
-        if (res.ok) {
-          const data = await res.json();
-          setCampaigns(Array.isArray(data.items) ? (data.items as NotificationCampaign[]) : []);
-          setFcmConfigured(Boolean(data.fcmConfigured));
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Unable to load notification campaigns (HTTP ${res.status}).`);
         }
+        setCampaigns(Array.isArray(data.items) ? (data.items as NotificationCampaign[]) : []);
+        setFcmConfigured(Boolean(data.fcmConfigured));
       }
     } catch (err) {
-      onErrorMessage(err instanceof Error ? err.message : 'Unable to load platform data.');
+      onErrorRef.current(err instanceof Error ? err.message : 'Unable to load platform data.');
     } finally {
       setLoading(false);
     }
-  }, [authFetch, mode, onErrorMessage]);
+  }, [authFetch, mode]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const handleValidateApk = async () => {
+    if (!apkFile) {
+      onErrorMessage('Select a signed Android .apk binary file first.');
+      return;
+    }
+    if (!apkFile.name.toLowerCase().endsWith('.apk')) {
+      onErrorMessage('Only .apk files are accepted.');
+      return;
+    }
+    setValidating(true);
+    setValidationReport(null);
+    onErrorMessage('');
+    onSuccessMessage('');
+    try {
+      const buf = await apkFile.arrayBuffer();
+      const res = await authFetch('/api/admin/releases/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/vnd.android.package-archive' },
+        body: buf,
+      });
+      const data = (await res.json().catch(() => ({}))) as ApkValidationReport & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || `APK validation request failed (HTTP ${res.status}).`);
+      }
+      setValidationReport(data);
+      if (data.manifest) {
+        setVersionName(data.manifest.versionName || '');
+        setVersionCode(String(data.manifest.versionCode || ''));
+        setSupportedAndroid(sdkToLabel(data.manifest.minSdkVersion));
+        if (!minSupportedCode || Number(minSupportedCode) > data.manifest.versionCode) {
+          setMinSupportedCode('1');
+        }
+      }
+      if (data.signing?.certSha256) {
+        setSigningCertSha256(data.signing.certSha256);
+      }
+      if (data.valid) {
+        onSuccessMessage(
+          `APK validation passed (${data.manifest?.packageName} v${data.manifest?.versionName}, code ${data.manifest?.versionCode}). Ready to upload & stage.`
+        );
+      } else {
+        onErrorMessage(data.errors?.[0] || 'APK failed validation checks. Review the report below.');
+      }
+    } catch (err) {
+      onErrorMessage(err instanceof Error ? err.message : 'Unable to validate APK.');
+    } finally {
+      setValidating(false);
+    }
+  };
 
   const handleUploadApk = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -137,7 +262,7 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
     onSuccessMessage('');
     try {
       const qs = new URLSearchParams({
-        packageName: 'in.govcareer.app',
+        packageName: validationReport?.manifest?.packageName || 'in.govcareer.app',
         versionName: versionName.trim(),
         versionCode: versionCode.trim(),
         minSupportedVersionCode: minSupportedCode.trim() || '1',
@@ -152,10 +277,38 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
         headers: { 'Content-Type': 'application/vnd.android.package-archive' },
         body: buf,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'APK upload failed.');
-      onSuccessMessage(`Uploaded APK v${versionName.trim()} (${versionCode.trim()}) — SHA-256 verified and staged for approval.`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (Array.isArray(data.errors) && data.errors.length > 0) {
+          setValidationReport({
+            valid: false,
+            fileSha256: validationReport?.fileSha256 || '',
+            fileSizeBytes: apkFile.size,
+            manifest: data.manifest || validationReport?.manifest || null,
+            signing: data.signing || validationReport?.signing || {
+              signingScheme: 'none',
+              certSha256: '',
+              subject: '',
+              issuer: '',
+              validFrom: null,
+              validTo: null,
+              isDebugSigned: false,
+            },
+            existingHighestVersionCode: validationReport?.existingHighestVersionCode || 0,
+            expectedPackageId: validationReport?.expectedPackageId || 'in.govcareer.app',
+            certPinConfigured: validationReport?.certPinConfigured || false,
+            errors: data.errors as string[],
+            warnings: Array.isArray(data.warnings) ? (data.warnings as string[]) : [],
+          });
+        }
+        throw new Error(data.error || 'APK upload failed.');
+      }
+      const uploadedRel = data.release as AndroidAppRelease | undefined;
+      onSuccessMessage(
+        `Uploaded APK v${uploadedRel?.versionName || versionName.trim()} (${uploadedRel?.versionCode || versionCode.trim()}) — manifest, signature & SHA-256 verified and staged for approval.`
+      );
       setApkFile(null);
+      setValidationReport(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
       setVersionName('');
       setVersionCode('');
@@ -171,6 +324,41 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
     }
   };
 
+  const openPolicyEditor = (rel: AndroidAppRelease) => {
+    setPolicyRelease(rel);
+    setPolicyMandatory(Boolean(rel.isMandatory));
+    setPolicyMinCode(String(rel.minSupportedVersionCode || 1));
+    setPolicyNotes(rel.releaseNotes || '');
+  };
+
+  const handleSavePolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!policyRelease) return;
+    setSavingPolicy(true);
+    onErrorMessage('');
+    onSuccessMessage('');
+    try {
+      const res = await authFetch(`/api/admin/releases/${encodeURIComponent(policyRelease.id)}/policy`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          isMandatory: policyMandatory,
+          minSupportedVersionCode: Number(policyMinCode),
+          releaseNotes: policyNotes.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Unable to update release policy.');
+      onSuccessMessage(`Updated update policy for v${policyRelease.versionName} (${policyRelease.versionCode}).`);
+      setPolicyRelease(null);
+      await loadData();
+      onRefreshAudit?.();
+    } catch (err) {
+      onErrorMessage(err instanceof Error ? err.message : 'Unable to update release policy.');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
   const handleReleaseAction = async (id: string, action: 'approve' | 'publish' | 'rollback') => {
     setActionId(`${id}:${action}`);
     onErrorMessage('');
@@ -179,9 +367,11 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
       const res = await authFetch(`/api/admin/releases/${encodeURIComponent(id)}/${action}`, {
         method: 'POST',
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `Unable to ${action} release.`);
-      onSuccessMessage(`Release ${id} ${action === 'rollback' ? 'rolled back' : `${action}d`}.`);
+      const fcmNote =
+        action === 'publish' && data.fcmDispatch?.sent ? ' · FCM app_update push dispatched.' : '';
+      onSuccessMessage(`Release ${id} ${action === 'rollback' ? 'rolled back' : `${action}d`}.${fcmNote}`);
       await loadData();
       onRefreshAudit?.();
     } catch (err) {
@@ -299,20 +489,144 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
         </div>
         <div className="rounded-2xl bg-white border border-[#7050D8]/12 p-4">
           <p className="text-[11px] font-semibold text-[#77718B]">Latest Android APK</p>
-          <p className="mt-1 font-display text-xl font-bold text-[#211B35] font-mono-num">
-            {manifest?.latestAndroidRelease
-              ? `v${manifest.latestAndroidRelease.versionName} (${manifest.latestAndroidRelease.versionCode})`
-              : 'Not published'}
-          </p>
-          <p className="text-[11px] text-[#77718B] mt-0.5">
-            {manifest?.latestAndroidRelease ? 'Live at /api/app/download/latest' : 'Upload signed build below'}
-          </p>
+          {(() => {
+            const publishedRecord = releases.find((r) => r.status === 'published');
+            if (manifest?.latestAndroidRelease) {
+              return (
+                <>
+                  <p className="mt-1 font-display text-xl font-bold text-[#211B35] font-mono-num">
+                    v{manifest.latestAndroidRelease.versionName} ({manifest.latestAndroidRelease.versionCode})
+                  </p>
+                  <p className="text-[11px] text-[#77718B] mt-0.5">Live at /api/app/download/latest</p>
+                </>
+              );
+            }
+            if (publishedRecord) {
+              return (
+                <>
+                  <p className="mt-1 font-display text-xl font-bold text-[#B45309] font-mono-num">
+                    v{publishedRecord.versionName} ({publishedRecord.versionCode})
+                  </p>
+                  <p className="text-[11px] text-[#B91C1C] mt-0.5 font-semibold">
+                    Metadata published · APK binary missing
+                  </p>
+                </>
+              );
+            }
+            return (
+              <>
+                <p className="mt-1 font-display text-xl font-bold text-[#211B35] font-mono-num">
+                  Not published
+                </p>
+                <p className="text-[11px] text-[#77718B] mt-0.5">Upload signed build below</p>
+              </>
+            );
+          })()}
         </div>
       </div>
 
       {/* MODE 1: ANDROID APK RELEASES */}
       {mode === 'releases' && (
         <div className="space-y-6">
+          {diagnostics && (
+            <div className="rounded-3xl bg-white border border-[#7050D8]/12 p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-[#7050D8]" />
+                  <h3 className="font-display text-sm font-bold text-[#211B35]">
+                    Release System Diagnostics
+                  </h3>
+                </div>
+                <span className="text-[11px] text-[#77718B] font-mono-num">
+                  Last refresh:{' '}
+                  {diagnostics.lastSuccessfulRefresh
+                    ? new Date(diagnostics.lastSuccessfulRefresh).toLocaleString()
+                    : 'Not yet'}
+                </span>
+              </div>
+
+              {(diagnostics.collectionAccess === 'fallback_published_only' ||
+                diagnostics.missingBinaryObjects.some((m) => m.status === 'published') ||
+                diagnostics.duplicatePublishedCount > 1) && (
+                <div className="rounded-2xl bg-[#FEF3C7] border border-[#FDE68A] p-3.5 flex items-start gap-2.5 text-xs text-[#92400E]">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309]" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">{diagnostics.recoveryStatus}</p>
+                    {diagnostics.note && <p className="text-[11px] text-[#92400E]/90">{diagnostics.note}</p>}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                  <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">Authentication</p>
+                  <p className="mt-1 font-bold text-[#15803D] capitalize">{diagnostics.authStatus}</p>
+                </div>
+                <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                  <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">Admin Authorisation</p>
+                  <p className="mt-1 font-bold text-[#211B35] capitalize">
+                    {diagnostics.adminAuthorizationStatus.replace('_', ' ')}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                  <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">Firestore &amp; appReleases</p>
+                  <p
+                    className={`mt-1 font-bold ${
+                      diagnostics.collectionAccess === 'ok'
+                        ? 'text-[#15803D]'
+                        : diagnostics.collectionAccess === 'http_403'
+                        ? 'text-[#B91C1C]'
+                        : 'text-[#B45309]'
+                    }`}
+                  >
+                    {diagnostics.collectionAccess === 'ok'
+                      ? 'Connected (Full Access)'
+                      : diagnostics.collectionAccess === 'fallback_filtered_status'
+                      ? 'Connected (Filtered Fallback)'
+                      : diagnostics.collectionAccess === 'fallback_published_only'
+                      ? 'Fallback (Published Only)'
+                      : diagnostics.collectionAccess === 'http_403'
+                      ? 'Denied (HTTP 403)'
+                      : 'Connection Error'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                  <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">APK Storage</p>
+                  <p
+                    className={`mt-1 font-bold ${
+                      diagnostics.storageStatus === 'persistent_dir_ready' || diagnostics.storageStatus === 'gcs_configured'
+                        ? 'text-[#15803D]'
+                        : diagnostics.storageStatus === 'missing_objects'
+                        ? 'text-[#B91C1C]'
+                        : 'text-[#B45309]'
+                    }`}
+                  >
+                    {diagnostics.storageStatus === 'missing_objects'
+                      ? 'Binary Missing'
+                      : diagnostics.storageMode === 'gcs_bucket'
+                      ? 'GCS Configured'
+                      : diagnostics.storageMode === 'persistent_env_dir'
+                      ? 'Persistent Dir Ready'
+                      : 'Ephemeral Local Disk'}
+                  </p>
+                </div>
+              </div>
+
+              {diagnostics.missingBinaryObjects.length > 0 && (
+                <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] p-3 text-[11px] text-[#B91C1C] space-y-1">
+                  <p className="font-semibold">Missing APK Binary Objects ({diagnostics.missingBinaryObjects.length}):</p>
+                  <ul className="space-y-0.5 font-mono-num">
+                    {diagnostics.missingBinaryObjects.map((m) => (
+                      <li key={m.id}>
+                        {m.id} · v{m.versionName} ({m.versionCode}) · {m.fileName} · {m.sha256.slice(0, 12)}…
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
           <form
             onSubmit={handleUploadApk}
             className="rounded-3xl bg-white border border-[#7050D8]/12 p-6 space-y-4"
@@ -334,7 +648,7 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
               </button>
             </div>
             <p className="text-xs text-[#77718B] leading-relaxed">
-              Server validates ZIP/APK archive magic bytes, computes the authoritative SHA-256 checksum, confines storage outside public web root, and requires explicit Approve → Publish steps. Only authorised Super Administrators can upload or publish builds.
+              Server inspects the embedded AndroidManifest.xml and APK signing certificate (v2/v3), rejects incompatible package IDs, mismatched signing keys, duplicates, and non-monotonic version codes, computes SHA-256, and requires explicit Approve → Publish steps. Only authorised Super Administrators can validate, upload, configure policy, or publish builds.
             </p>
 
             {!isSuperAdmin ? (
@@ -381,7 +695,10 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     ref={fileInputRef}
                     type="file"
                     accept=".apk,application/vnd.android.package-archive"
-                    onChange={(e) => setApkFile(e.target.files?.[0] || null)}
+                    onChange={(e) => {
+                      setApkFile(e.target.files?.[0] || null);
+                      setValidationReport(null);
+                    }}
                     className="h-10 px-3 py-2 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs"
                   />
                   <input
@@ -409,15 +726,130 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     />
                     Mandatory update (block older builds below min supported code)
                   </label>
-                  <button
-                    type="submit"
-                    disabled={uploading || !apkFile}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-                  >
-                    {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                    {uploading ? 'Uploading & Hashing…' : 'Upload & Stage APK'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={validating || uploading || !apkFile}
+                      onClick={() => void handleValidateApk()}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F3EEFF] border border-[#D9C8FF] text-[#7050D8] text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {validating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCheck2 className="w-3.5 h-3.5" />}
+                      {validating ? 'Inspecting APK…' : 'Validate APK'}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={uploading || validating || !apkFile}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                      {uploading ? 'Uploading & Hashing…' : 'Upload & Stage APK'}
+                    </button>
+                  </div>
                 </div>
+
+                {validationReport && (
+                  <div
+                    className={`rounded-2xl border p-4 space-y-3 text-xs ${
+                      validationReport.valid
+                        ? 'bg-[#F0FDF4] border-[#BBF7D0]'
+                        : 'bg-[#FEF2F2] border-[#FECACA]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p
+                        className={`font-bold ${
+                          validationReport.valid ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                        }`}
+                      >
+                        {validationReport.valid
+                          ? 'APK Inspection Passed — Eligible to Upload & Stage'
+                          : 'APK Validation Failed — Upload Blocked'}
+                      </p>
+                      <span className="text-[11px] font-mono-num text-[#77718B]">
+                        {formatBytes(validationReport.fileSizeBytes)} · scheme {validationReport.signing.signingScheme}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      <div className="rounded-xl bg-white/80 border border-[#7050D8]/10 p-2.5">
+                        <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">Package ID</p>
+                        <p className="mt-0.5 font-mono-num font-semibold text-[#211B35] break-all">
+                          {validationReport.manifest?.packageName || 'Missing'}
+                        </p>
+                        <p className="text-[10px] text-[#77718B]">Expected: {validationReport.expectedPackageId}</p>
+                      </div>
+                      <div className="rounded-xl bg-white/80 border border-[#7050D8]/10 p-2.5">
+                        <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">Version</p>
+                        <p className="mt-0.5 font-mono-num font-semibold text-[#211B35]">
+                          {validationReport.manifest
+                            ? `v${validationReport.manifest.versionName} (${validationReport.manifest.versionCode})`
+                            : 'Missing'}
+                        </p>
+                        <p className="text-[10px] text-[#77718B]">
+                          Highest existing code: {validationReport.existingHighestVersionCode}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-white/80 border border-[#7050D8]/10 p-2.5">
+                        <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">SDK Levels</p>
+                        <p className="mt-0.5 font-mono-num font-semibold text-[#211B35]">
+                          min {validationReport.manifest?.minSdkVersion ?? '—'} · target{' '}
+                          {validationReport.manifest?.targetSdkVersion ?? '—'}
+                        </p>
+                        <p className="text-[10px] text-[#77718B]">
+                          {sdkToLabel(validationReport.manifest?.minSdkVersion)}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-white/80 border border-[#7050D8]/10 p-2.5">
+                        <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">Signing Cert</p>
+                        <p
+                          className={`mt-0.5 font-semibold ${
+                            validationReport.signing.isDebugSigned
+                              ? 'text-[#B45309]'
+                              : validationReport.signing.certSha256
+                              ? 'text-[#15803D]'
+                              : 'text-[#B91C1C]'
+                          }`}
+                        >
+                          {validationReport.signing.isDebugSigned
+                            ? 'Debug certificate'
+                            : validationReport.signing.certSha256
+                            ? 'Release cert detected'
+                            : 'No cert found'}
+                        </p>
+                        {validationReport.signing.certSha256 && (
+                          <p
+                            className="text-[10px] font-mono-num text-[#77718B] truncate"
+                            title={validationReport.signing.certSha256}
+                          >
+                            {validationReport.signing.certSha256.slice(0, 18)}…
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {validationReport.fileSha256 && (
+                      <p className="text-[11px] font-mono-num text-[#77718B] break-all">
+                        File SHA-256: <span className="text-[#211B35]">{validationReport.fileSha256}</span>
+                      </p>
+                    )}
+
+                    {validationReport.errors.length > 0 && (
+                      <ul className="list-disc list-inside space-y-1 text-[#B91C1C] font-medium">
+                        {validationReport.errors.map((errMsg, idx) => (
+                          <li key={idx}>{errMsg}</li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {validationReport.warnings.length > 0 && (
+                      <ul className="list-disc list-inside space-y-1 text-[#92400E]">
+                        {validationReport.warnings.map((warnMsg, idx) => (
+                          <li key={idx}>{warnMsg}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </form>
@@ -465,12 +897,37 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                           {rel.status.replace('_', ' ')}
                         </span>
                       </td>
-                      <td className="py-3 px-4 font-mono-num text-[#77718B]">{formatBytes(rel.fileSizeBytes)}</td>
-                      <td className="py-3 px-4 font-mono-num text-[10px] text-[#77718B]">
+                      <td className="py-3 px-4 font-mono-num text-[#77718B]">
+                        <p>{formatBytes(rel.fileSizeBytes)}</p>
+                        {rel.binaryPresent === false && (
+                          <p className="text-[10px] font-sans font-semibold text-[#B91C1C]">
+                            APK file missing on disk
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 font-mono-num text-[10px] text-[#77718B]" title={rel.sha256}>
                         {rel.sha256.slice(0, 14)}…
                       </td>
                       <td className="py-3 px-4 font-mono-num text-[#211B35]">{rel.downloadCount || 0}</td>
-                      <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                      <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewRelease(rel)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF9FD] border border-[#7050D8]/15 text-[#211B35] font-semibold cursor-pointer hover:bg-[#F3EEFF]"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Preview
+                        </button>
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => openPolicyEditor(rel)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF9FD] border border-[#7050D8]/15 text-[#7050D8] font-semibold cursor-pointer hover:bg-[#F3EEFF]"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                            Policy
+                          </button>
+                        )}
                         {isSuperAdmin && rel.status === 'pending_approval' && (
                           <button
                             type="button"
@@ -518,6 +975,163 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
               </table>
             </div>
           </div>
+
+          {previewRelease && (
+            <div className="fixed inset-0 z-50 bg-[#211B35]/40 backdrop-blur-[2px] flex items-center justify-center p-4">
+              <div className="w-full max-w-md rounded-3xl bg-white border border-[#7050D8]/15 shadow-xl p-6 space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] font-semibold text-[#7050D8] uppercase tracking-wider">
+                      Public App Download Preview
+                    </p>
+                    <h3 className="font-display text-xl font-bold text-[#211B35] mt-1">
+                      GovCareer v{previewRelease.versionName}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewRelease(null)}
+                    aria-label="Close preview"
+                    className="p-1.5 rounded-xl text-[#77718B] hover:bg-[#FAF9FD] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                    <p className="text-[11px] text-[#77718B]">App size</p>
+                    <p className="font-bold text-[#211B35] mt-0.5 font-mono-num">
+                      {formatBytes(previewRelease.fileSizeBytes)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                    <p className="text-[11px] text-[#77718B]">Android requirement</p>
+                    <p className="font-bold text-[#211B35] mt-0.5">
+                      {previewRelease.supportedAndroid || 'Android 8.0+'}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                    <p className="text-[11px] text-[#77718B]">Update policy</p>
+                    <p className="font-bold text-[#211B35] mt-0.5">
+                      {previewRelease.isMandatory ? 'Required update' : 'Optional update'}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3">
+                    <p className="text-[11px] text-[#77718B]">Release date</p>
+                    <p className="font-bold text-[#211B35] mt-0.5">
+                      {previewRelease.publishedAt
+                        ? new Date(previewRelease.publishedAt).toLocaleDateString()
+                        : 'Not yet published'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-[#FAF9FD] border border-[#7050D8]/10 p-3.5 text-xs space-y-1">
+                  <p className="font-semibold text-[#211B35]">What&apos;s new</p>
+                  <p className="text-[#77718B] leading-relaxed whitespace-pre-wrap">
+                    {previewRelease.releaseNotes || 'Stability and synchronization improvements.'}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-[11px] text-[#77718B]">
+                    Preview only — no internal IDs or hashes shown publicly.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewRelease(null)}
+                    className="px-4 py-2 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {policyRelease && (
+            <div className="fixed inset-0 z-50 bg-[#211B35]/40 backdrop-blur-[2px] flex items-center justify-center p-4">
+              <form
+                onSubmit={handleSavePolicy}
+                className="w-full max-w-md rounded-3xl bg-white border border-[#7050D8]/15 shadow-xl p-6 space-y-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] font-semibold text-[#7050D8] uppercase tracking-wider">
+                      Update Policy Settings
+                    </p>
+                    <h3 className="font-display text-lg font-bold text-[#211B35] mt-0.5 font-mono-num">
+                      v{policyRelease.versionName} ({policyRelease.versionCode})
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPolicyRelease(null)}
+                    aria-label="Close policy editor"
+                    className="p-1.5 rounded-xl text-[#77718B] hover:bg-[#FAF9FD] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <label className="flex items-center gap-2.5 rounded-2xl bg-[#FAF9FD] border border-[#7050D8]/12 p-3 text-xs font-medium text-[#211B35] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={policyMandatory}
+                    onChange={(e) => setPolicyMandatory(e.target.checked)}
+                    className="rounded border-[#D9C8FF] text-[#7050D8]"
+                  />
+                  Mandatory update (blocks builds below minimum supported code)
+                </label>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-[#211B35]">
+                    Minimum supported versionCode (max {policyRelease.versionCode})
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    max={policyRelease.versionCode}
+                    value={policyMinCode}
+                    onChange={(e) => setPolicyMinCode(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs font-mono-num"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-[#211B35]">Release notes</label>
+                  <textarea
+                    required
+                    minLength={3}
+                    rows={4}
+                    value={policyNotes}
+                    onChange={(e) => setPolicyNotes(e.target.value)}
+                    className="w-full p-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setPolicyRelease(null)}
+                    className="px-4 py-2 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-[#211B35] text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPolicy}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {savingPolicy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    Save Policy
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
         </div>
       )}
 

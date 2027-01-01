@@ -71,19 +71,27 @@ export const AdminOverviewSection: React.FC<AdminOverviewSectionProps> = ({
   canViewUsers,
   canViewSecurity,
 }) => {
+  const userStatsUnavailable = canViewUsers && metrics !== null && !metrics.userStatsAvailable;
+  const fmtUser = (val: number | null | undefined): string => {
+    if (userStatsUnavailable || val === null || val === undefined) return '—';
+    return val.toLocaleString('en-IN');
+  };
+
   const userCards = canViewUsers
     ? [
-        { label: 'Total Registered Users', val: fmt(metrics?.totalUsers) },
-        { label: 'Active Users (30d)', val: fmt(metrics?.activeUsers) },
-        { label: 'New Today', val: fmt(metrics?.newToday) },
-        { label: 'New This Week', val: fmt(metrics?.newThisWeek) },
-        { label: 'New This Month', val: fmt(metrics?.newThisMonth) },
-        { label: 'Verified Emails', val: fmt(metrics?.verifiedEmailUsers) },
-        { label: 'Google Sign-In Users', val: fmt(metrics?.googleUsers) },
-        { label: 'Email / Password Users', val: fmt(metrics?.passwordUsers) },
-        { label: 'Active Sessions', val: fmt(metrics?.activeSessions) },
-        { label: 'Failed Login Attempts', val: fmt(metrics?.failedLoginAttempts), alert: (metrics?.failedLoginAttempts || 0) > 0 },
-        { label: 'Suspended Accounts', val: fmt(metrics?.suspendedAccounts), alert: (metrics?.suspendedAccounts || 0) > 0 },
+        { label: 'Registered Profiles', val: fmtUser(metrics?.totalUsers), note: 'Stored in Firestore (users)' },
+        { label: 'Active Profiles (30d)', val: fmtUser(metrics?.activeUsers), note: 'Active in last 30 days' },
+        { label: 'New Today', val: fmtUser(metrics?.newToday), note: 'Registered today (UTC)' },
+        { label: 'New Last 7 Days', val: fmtUser(metrics?.newThisWeek), note: 'Created in past 7 days' },
+        { label: 'New Last 30 Days', val: fmtUser(metrics?.newThisMonth), note: 'Created in past 30 days' },
+        { label: 'Verified Emails', val: fmtUser(metrics?.verifiedEmailUsers), note: 'emailVerified = true' },
+        { label: 'Unverified Emails', val: fmtUser(metrics?.unverifiedEmailUsers), note: 'emailVerified = false' },
+        { label: 'Google Sign-In', val: fmtUser(metrics?.googleUsers), note: 'google.com provider' },
+        { label: 'Email / Password', val: fmtUser(metrics?.passwordUsers), note: 'password provider' },
+        { label: 'Other / Unknown Provider', val: fmtUser((metrics?.otherProviderUsers ?? 0) + (metrics?.unknownProviderProfiles ?? 0)), note: metrics?.unknownProviderProfiles ? `${metrics.unknownProviderProfiles} missing provider` : 'Other provider' },
+        { label: 'Suspended Profiles', val: fmtUser(metrics?.suspendedAccounts), alert: (metrics?.suspendedAccounts || 0) > 0, note: 'Suspended in Firestore' },
+        { label: 'Active Sessions', val: fmt(metrics?.activeSessions), note: 'Verified API sessions (1h)' },
+        { label: 'Failed Login Attempts', val: fmt(metrics?.failedLoginAttempts), alert: (metrics?.failedLoginAttempts || 0) > 0, note: 'Captured telemetry' },
       ]
     : [];
 
@@ -118,16 +126,47 @@ export const AdminOverviewSection: React.FC<AdminOverviewSectionProps> = ({
 
       {canViewUsers && (
         <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-[#77718B]">User & Authentication Intelligence</h3>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-[#77718B]">Registered Profile Analytics (Firestore — Free Starter Tier)</h3>
+              {metrics?.userStatsAvailable && (
+                <p className="text-[11px] text-[#77718B] mt-0.5 font-mono-num">
+                  Source: Firestore user profiles (not raw Firebase Auth account listing)
+                  {metrics.userStatsLastSyncedAt
+                    ? ` · Synced ${new Date(metrics.userStatsLastSyncedAt).toLocaleString('en-IN')}`
+                    : ''}
+                  {metrics.userStatsCached ? ' (cached)' : ''}
+                </p>
+              )}
+            </div>
             <button
               onClick={() => onGoTab('users')}
-              className="text-xs font-semibold text-[#7050D8] hover:underline cursor-pointer"
+              className="text-xs font-semibold text-[#7050D8] hover:underline cursor-pointer self-start sm:self-auto"
             >
               Open User Directory
             </button>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">
+          {metrics?.userStatsAvailable && metrics.statsIncomplete && (
+            <div className="rounded-2xl bg-[#FFFBEB] border border-[#FDE68A] px-4 py-3 text-xs text-[#92400E]">
+              <p className="font-bold">Profile statistics are incomplete</p>
+              <p className="mt-0.5 text-[11px] text-[#92400E]/90">
+                {metrics.incompleteProfilesCount ?? 0} profile record(s) are missing registration metadata
+                {metrics.missingCreatedAtCount ? ` (${metrics.missingCreatedAtCount} missing createdAt)` : ''}
+                {metrics.unknownProviderProfiles ? ` · ${metrics.unknownProviderProfiles} missing authProvider` : ''}
+                {metrics.unknownVerificationProfiles ? ` · ${metrics.unknownVerificationProfiles} missing emailVerified` : ''}.
+                Missing values are reported as unknown rather than invented.
+              </p>
+            </div>
+          )}
+          {userStatsUnavailable && (
+            <div className="rounded-2xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 text-xs text-[#991B1B]">
+              <p className="font-bold">Unable to load user profile statistics</p>
+              <p className="mt-0.5 text-[11px] text-[#991B1B]/90">
+                {metrics?.userStatsError || 'Firestore user profile statistics are temporarily unavailable.'}
+              </p>
+            </div>
+          )}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
             {userCards.map((card) => (
               <div
                 key={card.label}
@@ -141,6 +180,7 @@ export const AdminOverviewSection: React.FC<AdminOverviewSectionProps> = ({
                 >
                   {loading && !metrics ? '…' : card.val}
                 </p>
+                {card.note && <p className="text-[10px] text-[#77718B] mt-0.5">{card.note}</p>}
               </div>
             ))}
           </div>

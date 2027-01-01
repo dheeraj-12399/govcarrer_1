@@ -31,11 +31,28 @@ export interface AdminUserStatsSummary {
   unverifiedEmailUsers: number;
   googleUsers: number;
   passwordUsers: number;
+  otherProviderUsers?: number;
+  unknownProviderProfiles?: number;
+  unknownVerificationProfiles?: number;
+  incompleteProfilesCount?: number;
+  missingCreatedAtCount?: number;
+  statsIncomplete?: boolean;
+  multiProviderUsers?: number | null;
+  disabledAccounts?: number;
+  enabledAccounts?: number;
   suspendedAccounts: number;
   newToday: number;
+  newThisWeek?: number;
+  newThisMonth?: number;
   activeSessions: number | null;
+  firestoreUserDocCount?: number | null;
+  firebaseAuthCount?: number | null;
+  discrepancy?: number | null;
   firebaseConnected: boolean;
   authListingAvailable: boolean;
+  dataSource?: string;
+  cached?: boolean;
+  cacheAgeSeconds?: number;
   lastSyncedAt: string | null;
 }
 
@@ -47,6 +64,7 @@ interface AdminUsersSectionProps {
   loading: boolean;
   realtimeConnected: boolean;
   userStats: AdminUserStatsSummary | null;
+  userStatsError?: string | null;
   lastSyncedAt: string | null;
   isSuperAdmin: boolean;
   canManageStatus: boolean;
@@ -64,6 +82,7 @@ interface AdminUsersSectionProps {
     dateTo: string;
     sort: 'newest' | 'oldest';
     page: number;
+    refresh?: boolean;
   }) => Promise<void>;
   onExportCsv: () => Promise<void>;
   onFetchUserDetail: (uid: string) => Promise<AdminUserDetail>;
@@ -124,6 +143,7 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
   loading,
   realtimeConnected,
   userStats,
+  userStatsError,
   lastSyncedAt,
   isSuperAdmin,
   canManageStatus,
@@ -182,6 +202,7 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
       dateFrom: string;
       dateTo: string;
       sort: 'newest' | 'oldest';
+      refresh?: boolean;
     }>
   ) => {
     void onLoadUsers({
@@ -194,6 +215,7 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
       dateTo: overrides?.dateTo ?? dateTo,
       sort: overrides?.sort ?? sortOrder,
       page: targetPage,
+      refresh: overrides?.refresh,
     });
   };
 
@@ -305,8 +327,8 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
           <h2 className="font-display text-lg font-bold text-[#211B35]">User Management</h2>
           <p className="text-xs text-[#77718B]">
             Showing <span className="font-mono-num font-semibold text-[#211B35]">{users.length}</span> of{' '}
-            <span className="font-mono-num font-semibold text-[#211B35]">{total}</span> registered Firebase accounts.
-            Passwords, authentication tokens, and secret hashes are never exposed.
+            <span className="font-mono-num font-semibold text-[#211B35]">{total}</span> registered Firestore profiles.
+            Direct Firebase Auth account counts are not available on the Free Starter Tier.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -323,52 +345,88 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
           )}
           <button
             type="button"
-            onClick={() => applyFilters(page)}
+            onClick={() => applyFilters(page, { refresh: true })}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white border border-[#D9C8FF] text-xs font-semibold text-[#211B35] hover:bg-[#F3EEFF] cursor-pointer disabled:opacity-60"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh Firebase
+            Refresh Profiles
           </button>
         </div>
       </div>
 
-      {/* Live Firebase Sync Status Banner */}
+      {/* Firestore Profile Sync Status Banner (Free Starter Tier) */}
       <div className="rounded-2xl bg-[#FAF9FD] border border-[#7050D8]/12 px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className={`font-semibold ${realtimeConnected ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
-            Firebase Status: {realtimeConnected ? 'Live Real-Time Sync Connected' : 'Synchronizing via Verified API'}
+          <span
+            className={`font-semibold ${
+              userStats?.firebaseConnected
+                ? 'text-[#15803D]'
+                : userStatsError
+                  ? 'text-[#B91C1C]'
+                  : 'text-[#B45309]'
+            }`}
+          >
+            Firestore Profiles:{' '}
+            {userStats?.firebaseConnected
+              ? userStats.cached
+                ? `Connected (cached ${userStats.cacheAgeSeconds ?? 0}s ago)`
+                : 'Live snapshot synchronized'
+              : userStatsError
+                ? 'Unable to load profile statistics'
+                : 'Loading profiles…'}
           </span>
           <span className="text-[#77718B] font-mono-num">
-            Last synced: {lastSyncedAt ? fmtDateTime(lastSyncedAt) : 'Just now'}
+            Last synced: {lastSyncedAt ? fmtDateTime(lastSyncedAt) : 'Not synced yet'}
           </span>
         </div>
-        <span className="text-[11px] text-[#77718B]">
-          Source: Existing Firestore users collection (real-time listener active)
+        <span className="text-[11px] text-[#77718B] font-mono-num">
+          {realtimeConnected
+            ? 'Source: Firestore users collection (real-time listener active)'
+            : 'Source: Firestore users collection (Starter Tier compatible)'}
         </span>
       </div>
 
-      {/* User Statistics Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
+      {userStats?.firebaseConnected && userStats.statsIncomplete && (
+        <div className="rounded-2xl bg-[#FFFBEB] border border-[#FDE68A] px-4 py-3 text-xs text-[#92400E]">
+          <p className="font-bold">Profile statistics are incomplete</p>
+          <p className="mt-0.5 text-[11px]">
+            {userStats.incompleteProfilesCount ?? 0} profile record(s) are missing metadata
+            {userStats.missingCreatedAtCount ? ` (${userStats.missingCreatedAtCount} missing createdAt)` : ''}
+            {userStats.unknownProviderProfiles ? ` · ${userStats.unknownProviderProfiles} missing authProvider` : ''}
+            {userStats.unknownVerificationProfiles ? ` · ${userStats.unknownVerificationProfiles} missing emailVerified` : ''}.
+            Missing fields are flagged honestly rather than guessed.
+          </p>
+        </div>
+      )}
+
+      {userStatsError && !userStats?.firebaseConnected && (
+        <div className="rounded-2xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3.5 text-xs text-[#991B1B]">
+          <p className="font-bold">Unable to load user profile statistics</p>
+          <p className="mt-1 text-[11px]">{userStatsError}</p>
+        </div>
+      )}
+
+      {/* Registered Profile Statistics Cards (never displays 0 when Firestore read fails) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
         {[
-          { label: 'Total Users', val: userStats?.totalUsers ?? total },
-          { label: 'Active (30d)', val: userStats?.activeUsers ?? 0 },
-          { label: 'Verified Emails', val: userStats?.verifiedEmailUsers ?? 0 },
-          { label: 'Unverified', val: userStats?.unverifiedEmailUsers ?? 0 },
-          { label: 'Google Sign-In', val: userStats?.googleUsers ?? 0 },
-          { label: 'Email / Pass', val: userStats?.passwordUsers ?? 0 },
-          { label: 'New Today', val: userStats?.newToday ?? 0 },
-          { label: 'Suspended', val: userStats?.suspendedAccounts ?? 0, alert: (userStats?.suspendedAccounts ?? 0) > 0 },
+          { label: 'Registered Profiles', val: userStats?.firebaseConnected ? userStats.totalUsers : null, note: 'Firestore users collection' },
+          { label: 'Active Profiles (30d)', val: userStats?.firebaseConnected ? userStats.activeUsers : null, note: 'Non-suspended, active 30d' },
+          { label: 'New Today', val: userStats?.firebaseConnected ? userStats.newToday : null, note: 'Registered today (UTC)' },
+          { label: 'New Last 7 Days', val: userStats?.firebaseConnected ? (userStats.newThisWeek ?? null) : null, note: 'Past 7 days' },
+          { label: 'New Last 30 Days', val: userStats?.firebaseConnected ? (userStats.newThisMonth ?? null) : null, note: 'Past 30 days' },
+          { label: 'Verified Emails', val: userStats?.firebaseConnected ? userStats.verifiedEmailUsers : null, note: 'emailVerified = true' },
+          { label: 'Unverified Emails', val: userStats?.firebaseConnected ? userStats.unverifiedEmailUsers : null, note: userStats?.unknownVerificationProfiles ? `${userStats.unknownVerificationProfiles} unknown` : 'emailVerified = false' },
+          { label: 'Google Sign-In', val: userStats?.firebaseConnected ? userStats.googleUsers : null, note: 'google.com provider' },
+          { label: 'Email / Password', val: userStats?.firebaseConnected ? userStats.passwordUsers : null, note: 'password provider' },
+          { label: 'Other / Unknown', val: userStats?.firebaseConnected ? ((userStats.otherProviderUsers ?? 0) + (userStats.unknownProviderProfiles ?? 0)) : null, note: userStats?.unknownProviderProfiles ? `${userStats.unknownProviderProfiles} missing provider` : 'Other provider' },
         ].map((stat) => (
           <div key={stat.label} className="rounded-2xl bg-white border border-[#7050D8]/12 p-3.5">
             <p className="text-[10px] font-medium text-[#77718B] leading-tight">{stat.label}</p>
-            <p
-              className={`mt-1 font-display text-lg font-bold font-mono-num ${
-                stat.alert ? 'text-[#B91C1C]' : 'text-[#211B35]'
-              }`}
-            >
-              {stat.val.toLocaleString('en-IN')}
+            <p className="mt-1 font-display text-lg font-bold font-mono-num text-[#211B35]">
+              {stat.val === null ? '—' : stat.val.toLocaleString('en-IN')}
             </p>
+            <p className="text-[10px] text-[#77718B] mt-0.5">{stat.note}</p>
           </div>
         ))}
       </div>
@@ -411,6 +469,8 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
             className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs text-[#211B35]"
           >
             <option value="all">All Statuses</option>
+            <option value="enabled">Enabled (Firebase Auth)</option>
+            <option value="disabled">Disabled (Firebase Auth)</option>
             <option value="active">Active</option>
             <option value="suspended">Suspended</option>
           </select>
@@ -425,6 +485,7 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
             <option value="all">All Providers</option>
             <option value="google.com">Google OAuth</option>
             <option value="password">Email / Password</option>
+            <option value="other">Other Providers</option>
           </select>
           <select
             value={verifiedFilter}
@@ -550,15 +611,19 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
                         </div>
                       )}
                       <div className="min-w-0">
-                        <p className="font-semibold text-[#211B35] truncate max-w-[170px]">{u.displayName}</p>
-                        <p className="font-mono-num text-[10px] text-[#77718B] truncate max-w-[140px]">
-                          {u.uid.slice(0, 12)}…
+                        <p className={`font-semibold truncate max-w-[170px] ${u.nameUnavailable ? 'text-[#77718B] italic' : 'text-[#211B35]'}`}>
+                          {u.displayName || 'Unavailable'}
+                        </p>
+                        <p className="font-mono-num text-[10px] text-[#77718B] truncate max-w-[170px]" title={u.uid}>
+                          {u.uid}
                         </p>
                       </div>
                     </div>
                   </td>
                   <td className="py-3 px-4">
-                    <p className="text-[#211B35] font-medium truncate max-w-[210px]">{u.email}</p>
+                    <p className={`font-medium truncate max-w-[210px] ${u.emailUnavailable ? 'text-[#77718B] italic' : 'text-[#211B35]'}`}>
+                      {u.email || 'Unavailable'}
+                    </p>
                     <p className={`text-[11px] font-semibold ${u.emailVerified ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
                       {u.emailVerified ? 'Verified' : 'Unverified'}
                     </p>
@@ -570,13 +635,21 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
                         <Lock className="w-3 h-3 inline ml-1 text-[#7050D8]" aria-label="Allowlisted Super Admin" />
                       )}
                     </p>
-                    <p className={`text-[11px] font-semibold capitalize ${u.accountStatus === 'suspended' ? 'text-[#B91C1C]' : 'text-[#15803D]'}`}>
-                      {u.accountStatus}
+                    <p className={`text-[11px] font-semibold ${u.disabled || u.accountStatus === 'suspended' ? 'text-[#B91C1C]' : 'text-[#15803D]'}`}>
+                      {u.disabled ? 'Disabled' : u.accountStatus === 'suspended' ? 'Suspended' : 'Enabled'}
                     </p>
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
-                    <p className="text-[#211B35]">{providerLabel(u.authProvider)}</p>
-                    <p className="text-[10px] text-[#77718B]">{u.creationSource || 'web_google_oauth'}</p>
+                    <p className="text-[#211B35]">
+                      {u.providerUnavailable
+                        ? 'Unavailable'
+                        : u.providerIds && u.providerIds.length > 0
+                          ? u.providerIds.map((p) => providerLabel(p)).join(' + ')
+                          : providerLabel(u.authProvider)}
+                    </p>
+                    <p className="text-[10px] text-[#77718B]">
+                      {u.profileIncomplete ? 'Incomplete metadata' : (u.creationSource || 'Firestore profile')}
+                    </p>
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
                     <div className="w-20">
@@ -593,9 +666,9 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
                     {u.savedJobCount} / {u.applicationCount}
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
-                    <p className="font-mono-num text-[#211B35]">{fmtDate(u.createdAt)}</p>
+                    <p className="font-mono-num text-[#211B35]">{u.createdAt ? fmtDate(u.createdAt) : 'Unavailable'}</p>
                     <p className="font-mono-num text-[10px] text-[#77718B]">
-                      {u.lastLoginAt ? fmtDate(u.lastLoginAt) : '—'}
+                      {u.lastSignInAt || u.lastLoginAt ? `Last: ${fmtDate(u.lastSignInAt || u.lastLoginAt)}` : 'Never / Unavailable'}
                     </p>
                   </td>
                   <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -613,7 +686,11 @@ export const AdminUsersSection: React.FC<AdminUsersSectionProps> = ({
               {users.length === 0 && (
                 <tr>
                   <td colSpan={8} className="py-12 text-center text-[#77718B]">
-                    {loading ? 'Loading registered users…' : 'No user accounts match the current filters.'}
+                    {loading
+                      ? 'Loading registered profiles from Firestore…'
+                      : userStatsError
+                        ? 'Unable to load user profile statistics'
+                        : 'No registered profiles match the current filters.'}
                   </td>
                 </tr>
               )}

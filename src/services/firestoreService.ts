@@ -15,12 +15,15 @@ import {
 import { CANONICAL_INDIAN_ORGANISATIONS } from '../data/indianCatalog';
 import { db, handleFirestoreError, OperationType, sanitizeId } from '../lib/firebase';
 import { computeLifecycleState, getTodayIST, type ExpiryTransition } from '../lib/lifecycle';
+import { DEFAULT_NOTIFICATION_PREFS, buildDeduplicatedMatches, isCategoryAllowed, toNotificationDraft } from '../lib/jobAlerts';
 import type {
   ApplicationItem,
   ApplicationStatus,
   AuditLog,
   ExamEvent,
+  JobAlertProfile,
   NotificationItem,
+  NotificationPreferences,
   OfficialSource,
   Organisation,
   PrepAttempt,
@@ -239,6 +242,165 @@ export async function markNotificationRead(userId: string, notifId: string): Pro
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
+
+export async function markAllNotificationsRead(userId: string, notifIds: string[]): Promise<void> {
+  if (notifIds.length === 0) return;
+  const batch = writeBatch(db);
+  for (const id of notifIds.slice(0, 100)) {
+    batch.update(doc(db, 'users', userId, 'notifications', id), { isRead: true });
+  }
+  await batch.commit();
+}
+
+export async function fetchAlertProfiles(userId: string): Promise<JobAlertProfile[]> {
+  const path = `users/${userId}/alertProfiles`;
+  try {
+    const q = query(collection(db, path), limit(25));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as JobAlertProfile);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function saveAlertProfile(
+  userId: string,
+  profile: Omit<JobAlertProfile, 'userId' | 'createdAt' | 'updatedAt'>,
+  isNew: boolean
+): Promise<JobAlertProfile> {
+  const id = sanitizeId(profile.id || `alert-${Date.now()}`);
+  const path = `users/${userId}/alertProfiles/${id}`;
+  const cleanPayload: Record<string, unknown> = {
+    id,
+    userId,
+    name: profile.name.trim().slice(0, 80),
+    enabled: Boolean(profile.enabled),
+    careerFields: (profile.careerFields || []).slice(0, 15).map((v) => v.slice(0, 60)),
+    targetRoles: (profile.targetRoles || []).slice(0, 25).map((v) => v.trim().slice(0, 80)).filter(Boolean),
+    includeKeywords: (profile.includeKeywords || []).slice(0, 25).map((v) => v.trim().slice(0, 80)).filter(Boolean),
+    excludeRoles: (profile.excludeRoles || []).slice(0, 20).map((v) => v.trim().slice(0, 80)).filter(Boolean),
+    sectors: (profile.sectors || []).slice(0, 15).map((v) => v.slice(0, 60)),
+    qualification: (profile.qualification || '').slice(0, 80),
+    allIndia: Boolean(profile.allIndia),
+    preferredStates: (profile.preferredStates || []).slice(0, 36).map((v) => v.slice(0, 60)),
+    preferredCities: (profile.preferredCities || []).slice(0, 25).map((v) => v.trim().slice(0, 60)).filter(Boolean),
+    remoteAllowed: Boolean(profile.remoteAllowed),
+    createdVia: profile.createdVia === 'ai_assisted' ? 'ai_assisted' : 'guided',
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof profile.experienceMax === 'number' && profile.experienceMax >= 0 && profile.experienceMax <= 60) {
+    cleanPayload.experienceMax = Math.round(profile.experienceMax);
+  }
+  try {
+    if (isNew) {
+      await setDoc(doc(db, 'users', userId, 'alertProfiles', id), {
+        ...cleanPayload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(doc(db, 'users', userId, 'alertProfiles', id), cleanPayload);
+    }
+    return { ...profile, id, userId };
+  } catch (err) {
+    handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteAlertProfile(userId: string, profileId: string): Promise<void> {
+  const path = `users/${userId}/alertProfiles/${profileId}`;
+  try {
+    await deleteDoc(doc(db, 'users', userId, 'alertProfiles', profileId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchNotificationPrefs(userId: string): Promise<NotificationPreferences> {
+  const path = `users/${userId}/notificationPrefs/settings`;
+  try {
+    const snap = await getDocs(query(collection(db, `users/${userId}/notificationPrefs`), limit(5)));
+    const found = snap.docs.find((d) => d.id === 'settings');
+    if (found) {
+      const data = found.data() as Partial<NotificationPreferences>;
+      const base = DEFAULT_NOTIFICATION_PREFS(userId);
+      return {
+        ...base,
+        ...data,
+        categories: { ...base.categories, ...(data.categories || {}) },
+      };
+    }
+    return DEFAULT_NOTIFICATION_PREFS(userId);
+  } catch {
+    return DEFAULT_NOTIFICATION_PREFS(userId);
+  }
+}
+
+export async function saveNotificationPrefs(
+  userId: string,
+  prefs: Omit<NotificationPreferences, 'userId' | 'updatedAt'>
+): Promise<void> {
+  const path = `users/${userId}/notificationPrefs/settings`;
+  try {
+    await setDoc(doc(db, 'users', userId, 'notificationPrefs', 'settings'), {
+      userId,
+      masterEnabled: Boolean(prefs.masterEnabled),
+      pushOptIn: Boolean(prefs.pushOptIn),
+      quietHoursEnabled: Boolean(prefs.quietHoursEnabled),
+      quietHoursStart: (prefs.quietHoursStart || '22:00').slice(0, 10),
+      quietHoursEnd: (prefs.quietHoursEnd || '07:00').slice(0, 10),
+      categories: prefs.categories,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+/**
+ * Idempotently syncs matched alert notifications into Firestore using deterministic ID `match-${recId}`.
+ * Preserves existing read state & history, suppresses already-applied jobs, and caps writes per pass.
+ */
+export async function syncMatchedNotifications(input: {
+  userId: string;
+  recruitments: Recruitment[];
+  profiles: JobAlertProfile[];
+  applications: ApplicationItem[];
+  prefs: NotificationPreferences;
+  existingNotifications: NotificationItem[];
+}): Promise<{ created: number }> {
+  if (!input.prefs.masterEnabled || input.profiles.filter((p) => p.enabled).length === 0) {
+    return { created: 0 };
+  }
+  const existingIds = new Set(input.existingNotifications.map((n) => n.id));
+  const matches = buildDeduplicatedMatches({
+    recruitments: input.recruitments,
+    profiles: input.profiles,
+    applications: input.applications,
+  });
+
+  const toCreate = matches
+    .filter((m) => {
+      const notifId = `match-${m.recruitment.id}`.slice(0, 128);
+      if (existingIds.has(notifId)) return false;
+      if (!isCategoryAllowed(input.prefs, m.category)) return false;
+      if (m.isMissedOpportunity && !isCategoryAllowed(input.prefs, 'missed_opportunities')) return false;
+      return true;
+    })
+    .slice(0, 20);
+
+  if (toCreate.length === 0) return { created: 0 };
+
+  const batch = writeBatch(db);
+  for (const m of toCreate) {
+    const draft = toNotificationDraft(input.userId, m);
+    batch.set(doc(db, 'users', input.userId, 'notifications', draft.id), {
+      ...draft,
+      createdAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+  return { created: toCreate.length };
 }
 
 export async function recordPrepAttempt(

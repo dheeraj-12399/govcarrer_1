@@ -1,16 +1,22 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
   CheckCircle2,
   ClipboardCheck,
   ExternalLink,
+  FileCheck2,
   FileText,
+  GitCompareArrows,
+  Globe,
   Info,
+  ShieldAlert,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
+import { assessApplyFlow, buildReadinessChecklist } from '../lib/applyPortal';
 import { evaluateEligibility } from '../lib/eligibility';
 import { computeLifecycleState } from '../lib/lifecycle';
 import type { Recruitment, UserProfile } from '../types/govcareer';
@@ -18,41 +24,56 @@ import type { Recruitment, UserProfile } from '../types/govcareer';
 interface DetailPageProps {
   recruitment: Recruitment;
   isSaved: boolean;
+  isCompared: boolean;
+  compareCount: number;
   profile: UserProfile | null;
   onBack: () => void;
   onToggleSave: (rec: Recruitment) => void;
-  onTrackApplication: (rec: Recruitment) => Promise<void>;
+  onToggleCompare: (rec: Recruitment) => void;
+  onOpenCompare: () => void;
+  onTrackApplication: (rec: Recruitment, status?: 'interested' | 'applied') => Promise<void>;
   onGoEligibility: () => void;
 }
 
 export const DetailPage: React.FC<DetailPageProps> = ({
   recruitment,
   isSaved,
+  isCompared,
+  compareCount,
   profile,
   onBack,
   onToggleSave,
+  onToggleCompare,
+  onOpenCompare,
   onTrackApplication,
   onGoEligibility,
 }) => {
   const [tracking, setTracking] = useState(false);
+  const [confirmingApplied, setConfirmingApplied] = useState(false);
   const [trackedMsg, setTrackedMsg] = useState<string | null>(null);
+  const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
 
-  const eligibility = useMemo(() => {
-    return evaluateEligibility(profile || {}, recruitment);
-  }, [profile, recruitment]);
-
+  const eligibility = useMemo(() => evaluateEligibility(profile || {}, recruitment), [profile, recruitment]);
   const lifecycle = useMemo(() => computeLifecycleState(recruitment), [recruitment]);
+  const applyFlow = useMemo(() => assessApplyFlow(recruitment), [recruitment]);
+  const checklist = useMemo(() => buildReadinessChecklist(recruitment), [recruitment]);
 
-  const handleTrack = async () => {
-    setTracking(true);
+  const handleTrack = async (status: 'interested' | 'applied' = 'interested') => {
+    if (status === 'applied') setConfirmingApplied(true);
+    else setTracking(true);
     setTrackedMsg(null);
     try {
-      await onTrackApplication(recruitment);
-      setTrackedMsg('Added to your Application Tracker.');
+      await onTrackApplication(recruitment, status);
+      setTrackedMsg(
+        status === 'applied'
+          ? 'Marked as Applied (self-confirmed). Future alerts for this vacancy will be suppressed.'
+          : 'Added to your Application Tracker.'
+      );
     } catch (e) {
       setTrackedMsg(e instanceof Error ? e.message : 'Sign in to track applications.');
     } finally {
       setTracking(false);
+      setConfirmingApplied(false);
     }
   };
 
@@ -60,8 +81,9 @@ export const DetailPage: React.FC<DetailPageProps> = ({
     { label: 'Organisation', value: recruitment.orgName },
     { label: 'Post Name', value: recruitment.postName || recruitment.title },
     { label: 'Advertisement Number', value: recruitment.advtNo || 'Not specified' },
-    { label: 'Category', value: recruitment.category },
-    { label: 'Jurisdiction / State', value: recruitment.locationText || recruitment.state || (recruitment.jurisdiction === 'central' ? 'All India (Central)' : 'State') },
+    { label: 'Category / Sector', value: [recruitment.category, recruitment.subCategory].filter(Boolean).join(' · ') },
+    { label: 'Posting Location', value: recruitment.locationText || recruitment.state || (recruitment.jurisdiction === 'central' ? 'All India (Central)' : 'Not specified') },
+    ...(recruitment.workMode ? [{ label: 'Work Mode', value: recruitment.workMode }] : []),
     { label: 'Total Vacancies', value: recruitment.vacancies ? recruitment.vacancies.toLocaleString('en-IN') : recruitment.vacanciesText || 'Refer official PDF' },
     { label: 'Minimum Qualification', value: recruitment.minQualification || 'Refer official PDF' },
     { label: 'Qualification Detail', value: recruitment.qualificationDetail || 'Refer official notification' },
@@ -87,15 +109,28 @@ export const DetailPage: React.FC<DetailPageProps> = ({
     { label: 'Selection Process', value: recruitment.selectionProcess || 'Refer official notification' },
   ];
 
+  const completedCount = checklist.filter((i) => checkedIds[i.id]).length;
+
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-14">
-      <button
-        onClick={onBack}
-        className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#77718B] hover:text-[#7050D8] mb-6 cursor-pointer"
-      >
-        <ArrowLeft className="w-4 h-4" />
-        Back to listings
-      </button>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+        <button
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#77718B] hover:text-[#7050D8] cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to listings
+        </button>
+        {compareCount > 0 && (
+          <button
+            onClick={onOpenCompare}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] text-xs font-semibold cursor-pointer"
+          >
+            <GitCompareArrows className="w-3.5 h-3.5" />
+            Compare ({compareCount}/4)
+          </button>
+        )}
+      </div>
 
       {/* Top Banner Card */}
       <div className="lavender-atmosphere rounded-3xl p-6 sm:p-8 lg:p-10 border border-[#D9C8FF] shadow-sm">
@@ -117,17 +152,13 @@ export const DetailPage: React.FC<DetailPageProps> = ({
               {recruitment.title}
             </h1>
             <p className="text-sm text-[#77718B]">
-              {recruitment.category} · {recruitment.state || 'All India'}
+              {recruitment.category} · {recruitment.locationText || recruitment.state || 'All India'}
               {recruitment.extractedByAI ? ' · Reviewed from official text' : ''}
             </p>
             {(lifecycle.isArchived || lifecycle.isClosingSoon || lifecycle.deadlineExtended) && (
               <p
                 className={`text-xs font-semibold ${
-                  lifecycle.isArchived
-                    ? 'text-[#B91C1C]'
-                    : lifecycle.isClosingSoon
-                    ? 'text-[#B91C1C]'
-                    : 'text-[#B45309]'
+                  lifecycle.isArchived || lifecycle.isClosingSoon ? 'text-[#B91C1C]' : 'text-[#B45309]'
                 }`}
               >
                 {lifecycle.reason}
@@ -148,98 +179,279 @@ export const DetailPage: React.FC<DetailPageProps> = ({
               {isSaved ? 'Saved' : 'Save'}
             </button>
             <button
-              onClick={handleTrack}
+              onClick={() => onToggleCompare(recruitment)}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold border transition-colors cursor-pointer ${
+                isCompared
+                  ? 'bg-[#E7DEFF] text-[#7050D8] border-[#7050D8]/40'
+                  : 'bg-white text-[#211B35] border-[#D9C8FF] hover:bg-[#F3EEFF]'
+              }`}
+            >
+              <GitCompareArrows className="w-4 h-4" />
+              {isCompared ? 'In Compare' : 'Compare'}
+            </button>
+            <button
+              onClick={() => void handleTrack('interested')}
               disabled={tracking}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-[#211B35] border border-[#D9C8FF] hover:bg-[#F3EEFF] text-sm font-semibold cursor-pointer disabled:opacity-60"
             >
               <ClipboardCheck className="w-4 h-4 text-[#7050D8]" />
-              {tracking ? 'Adding…' : 'Track Application'}
+              {tracking ? 'Adding…' : 'Track'}
             </button>
-            {recruitment.officialApplyUrl && (
+          </div>
+        </div>
+
+        {/* Strict 6-State Apply Official Action Strip */}
+        <div
+          className={`mt-6 rounded-2xl p-4 sm:p-5 border flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+            applyFlow.state === 'open'
+              ? 'bg-white border-[#BBF7D0]'
+              : applyFlow.state === 'unverified_homepage' || applyFlow.state === 'opening_soon'
+              ? 'bg-[#FFFBEB] border-[#FDE68A]'
+              : 'bg-white border-[#E5E7EB]'
+          }`}
+        >
+          <div className="space-y-1 max-w-2xl">
+            <p
+              className={`text-xs font-bold inline-flex items-center gap-1.5 ${
+                applyFlow.state === 'open'
+                  ? 'text-[#15803D]'
+                  : applyFlow.state === 'unverified_homepage' || applyFlow.state === 'opening_soon'
+                  ? 'text-[#92400E]'
+                  : applyFlow.state === 'closed' || applyFlow.state === 'cancelled'
+                  ? 'text-[#B91C1C]'
+                  : 'text-[#77718B]'
+              }`}
+            >
+              {applyFlow.state === 'open' ? (
+                <ShieldCheck className="w-4 h-4" />
+              ) : applyFlow.state === 'unverified_homepage' || applyFlow.state === 'opening_soon' ? (
+                <AlertTriangle className="w-4 h-4" />
+              ) : (
+                <Info className="w-4 h-4" />
+              )}
+              {applyFlow.state === 'open'
+                ? 'Verified Official Application Portal'
+                : applyFlow.state === 'opening_soon'
+                ? 'Applications Opening Soon'
+                : applyFlow.state === 'closed'
+                ? 'Application Window Closed'
+                : applyFlow.state === 'cancelled'
+                ? 'Recruitment Cancelled'
+                : applyFlow.state === 'unverified_homepage'
+                ? 'Official Website Only — Direct Form Not Verified'
+                : 'Direct Official Application Link Unavailable'}
+            </p>
+            <p className="text-xs text-[#211B35]/85 leading-relaxed">{applyFlow.statusMessage}</p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {applyFlow.primaryUrl && (applyFlow.state === 'open' || applyFlow.state === 'unverified_homepage') ? (
               <a
-                href={recruitment.officialApplyUrl}
+                href={applyFlow.primaryUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-sm font-semibold"
+                className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                  applyFlow.state === 'open'
+                    ? 'cta-violet text-white'
+                    : 'bg-white border border-[#F59E0B] text-[#92400E] hover:bg-[#FEF3C7]'
+                }`}
               >
-                Official Apply Link
+                {applyFlow.primaryLabel}
                 <ExternalLink className="w-4 h-4" />
               </a>
+            ) : (
+              <span className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F3F4F6] text-[#6B7280] text-sm font-semibold">
+                {applyFlow.primaryLabel}
+              </span>
+            )}
+            {applyFlow.state !== 'closed' && applyFlow.state !== 'cancelled' && (
+              <button
+                type="button"
+                disabled={confirmingApplied}
+                onClick={() => void handleTrack('applied')}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] text-[#15803D] hover:bg-[#DCFCE7] text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {confirmingApplied ? 'Saving…' : 'Confirm I Applied'}
+              </button>
             )}
           </div>
         </div>
-        {trackedMsg && (
-          <p className="mt-4 text-xs font-semibold text-[#7050D8]">{trackedMsg}</p>
-        )}
+
+        {trackedMsg && <p className="mt-4 text-xs font-semibold text-[#7050D8]">{trackedMsg}</p>}
       </div>
 
       {/* Main Content Split */}
       <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
         {/* Structured Specification Table */}
-        <div className="lg:col-span-8 elevated-card rounded-3xl p-6 sm:p-8">
-          {recruitment.summary && (
-            <div className="mb-6 pb-5 border-b border-[#7050D8]/12">
-              <h2 className="font-display text-lg font-bold text-[#211B35] mb-2">Notification Summary</h2>
-              <p className="text-sm text-[#211B35]/90 leading-relaxed">{recruitment.summary}</p>
-            </div>
-          )}
-          <h2 className="font-display text-xl font-bold text-[#211B35] mb-5">
-            Recruitment Specifications
-          </h2>
-          <dl className="divide-y divide-[#7050D8]/10">
-            {rows.map((row) => (
-              <div key={row.label} className="py-3.5 grid grid-cols-1 sm:grid-cols-3 gap-1 sm:gap-4">
-                <dt className="text-xs font-semibold text-[#77718B]">{row.label}</dt>
-                <dd className="sm:col-span-2 text-sm text-[#211B35] font-medium">{row.value}</dd>
+        <div className="lg:col-span-8 space-y-6">
+          <div className="elevated-card rounded-3xl p-6 sm:p-8">
+            {recruitment.summary && (
+              <div className="mb-6 pb-5 border-b border-[#7050D8]/12">
+                <h2 className="font-display text-lg font-bold text-[#211B35] mb-2">Notification Summary</h2>
+                <p className="text-sm text-[#211B35]/90 leading-relaxed">{recruitment.summary}</p>
               </div>
-            ))}
-          </dl>
+            )}
+            <h2 className="font-display text-xl font-bold text-[#211B35] mb-5">
+              Recruitment Specifications
+            </h2>
+            <dl className="divide-y divide-[#7050D8]/10">
+              {rows.map((row) => (
+                <div key={row.label} className="py-3.5 grid grid-cols-1 sm:grid-cols-3 gap-1 sm:gap-4">
+                  <dt className="text-xs font-semibold text-[#77718B]">{row.label}</dt>
+                  <dd className="sm:col-span-2 text-sm text-[#211B35] font-medium">{row.value}</dd>
+                </div>
+              ))}
+            </dl>
 
-          {/* Official Links Section */}
-          <div className="mt-8 pt-6 border-t border-[#7050D8]/12 flex flex-wrap gap-3">
-            <a
-              href={recruitment.officialPageUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] text-sm font-semibold"
-            >
-              <ExternalLink className="w-4 h-4" />
-              Official Recruitment Page
-            </a>
-            {recruitment.officialPdfUrl && (
-              <a
-                href={recruitment.officialPdfUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white border border-[#D9C8FF] hover:bg-[#FAF9FD] text-[#211B35] text-sm font-semibold"
-              >
-                <FileText className="w-4 h-4 text-[#7050D8]" />
-                Official Notification PDF
-              </a>
+            {/* Strictly Separated Official Links vs Reference Links */}
+            <div className="mt-8 pt-6 border-t border-[#7050D8]/12 space-y-3">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-[#7050D8]">
+                Official Links & Reference Sources
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {applyFlow.officialApplication && (
+                  <a
+                    href={applyFlow.officialApplication.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-3.5 rounded-2xl border border-[#D9C8FF] bg-[#F3EEFF]/60 hover:bg-[#E7DEFF]/70 transition-colors flex items-start gap-2.5"
+                  >
+                    <ExternalLink className="w-4 h-4 text-[#7050D8] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#211B35]">{applyFlow.officialApplication.label}</p>
+                      <p className="text-[11px] text-[#77718B] truncate">{applyFlow.officialApplication.hostname}</p>
+                    </div>
+                  </a>
+                )}
+                {applyFlow.officialNotification && (
+                  <a
+                    href={applyFlow.officialNotification.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-3.5 rounded-2xl border border-[#D9C8FF] bg-white hover:bg-[#FAF9FD] transition-colors flex items-start gap-2.5"
+                  >
+                    <FileText className="w-4 h-4 text-[#7050D8] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#211B35]">{applyFlow.officialNotification.label}</p>
+                      <p className="text-[11px] text-[#77718B] truncate">{applyFlow.officialNotification.hostname}</p>
+                    </div>
+                  </a>
+                )}
+                {applyFlow.officialPage && applyFlow.officialPage.url !== applyFlow.officialApplication?.url && (
+                  <a
+                    href={applyFlow.officialPage.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-3.5 rounded-2xl border border-[#D9C8FF] bg-white hover:bg-[#FAF9FD] transition-colors flex items-start gap-2.5"
+                  >
+                    <Globe className="w-4 h-4 text-[#7050D8] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#211B35]">{applyFlow.officialPage.label}</p>
+                      <p className="text-[11px] text-[#77718B] truncate">{applyFlow.officialPage.hostname}</p>
+                    </div>
+                  </a>
+                )}
+                {applyFlow.sourceReference && (
+                  <a
+                    href={applyFlow.sourceReference.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`p-3.5 rounded-2xl border transition-colors flex items-start gap-2.5 ${
+                      applyFlow.sourceReference.isAggregator
+                        ? 'border-[#FDE68A] bg-[#FFFBEB] hover:bg-[#FEF3C7]'
+                        : 'border-[#E5E7EB] bg-[#FAF9FD] hover:bg-[#F3EEFF]'
+                    }`}
+                  >
+                    {applyFlow.sourceReference.isAggregator ? (
+                      <AlertTriangle className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" />
+                    ) : (
+                      <Info className="w-4 h-4 text-[#77718B] shrink-0 mt-0.5" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#211B35]">
+                        {applyFlow.sourceReference.isAggregator
+                          ? 'Third-Party Reference (Not Official Portal)'
+                          : 'Source Listing Reference'}
+                      </p>
+                      <p className="text-[11px] text-[#77718B] truncate">{applyFlow.sourceReference.hostname}</p>
+                    </div>
+                  </a>
+                )}
+              </div>
+              {recruitment.sourceNote && (
+                <p className="text-xs text-[#77718B] leading-relaxed">
+                  Source verification note: {recruitment.sourceNote}
+                </p>
+              )}
+            </div>
+
+            {recruitment.amendmentHistory && recruitment.amendmentHistory.length > 0 && (
+              <div className="mt-6 pt-5 border-t border-[#7050D8]/12">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-[#7050D8] mb-2.5">
+                  Amendment & Deadline History
+                </h3>
+                <ul className="space-y-1.5 text-xs text-[#211B35]">
+                  {recruitment.amendmentHistory.map((item, idx) => (
+                    <li key={`${idx}-${item.slice(0, 16)}`} className="leading-relaxed">
+                      • {item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </div>
-          {recruitment.sourceNote && (
-            <p className="mt-4 text-xs text-[#77718B] leading-relaxed">
-              Source verification note: {recruitment.sourceNote}
-            </p>
-          )}
-          {recruitment.amendmentHistory && recruitment.amendmentHistory.length > 0 && (
-            <div className="mt-6 pt-5 border-t border-[#7050D8]/12">
-              <h3 className="text-xs font-bold uppercase tracking-wide text-[#7050D8] mb-2.5">
-                Amendment & Deadline History
-              </h3>
-              <ul className="space-y-1.5 text-xs text-[#211B35]">
-                {recruitment.amendmentHistory.map((item, idx) => (
-                  <li key={`${idx}-${item.slice(0, 16)}`} className="leading-relaxed">
-                    • {item}
-                  </li>
-                ))}
+
+          {/* Vacancy-Grounded Application Readiness Checklist */}
+          {checklist.length > 0 && (
+            <div className="elevated-card rounded-3xl p-6 sm:p-8">
+              <div className="flex items-center justify-between gap-3 mb-4">
+                <div className="flex items-center gap-2.5">
+                  <FileCheck2 className="w-5 h-5 text-[#7050D8]" />
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-[#211B35]">
+                      Application Readiness Checklist
+                    </h2>
+                    <p className="text-xs text-[#77718B]">
+                      Built strictly from details stated in this notice — check the official PDF for exact scan/photo specifications.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-bold font-mono-num text-[#7050D8] shrink-0">
+                  {completedCount}/{checklist.length}
+                </span>
+              </div>
+              <ul className="divide-y divide-[#7050D8]/10">
+                {checklist.map((item) => {
+                  const checked = Boolean(checkedIds[item.id]);
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => setCheckedIds((p) => ({ ...p, [item.id]: !p[item.id] }))}
+                        className="w-full py-3 text-left flex items-start gap-3 cursor-pointer"
+                      >
+                        <CheckCircle2
+                          className={`w-4 h-4 shrink-0 mt-0.5 transition-colors ${
+                            checked ? 'text-[#15803D]' : 'text-[#D9C8FF]'
+                          }`}
+                        />
+                        <div>
+                          <p className={`text-sm font-semibold ${checked ? 'line-through text-[#77718B]' : 'text-[#211B35]'}`}>
+                            {item.label}
+                          </p>
+                          <p className="text-xs text-[#77718B] mt-0.5 leading-relaxed">{item.detail}</p>
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}
         </div>
 
-        {/* Right Eligibility Panel */}
+        {/* Right Sidebar: Eligibility + Authenticity */}
         <aside className="lg:col-span-4 space-y-5">
           <div className="elevated-card rounded-3xl p-6">
             <h3 className="font-display text-lg font-bold text-[#211B35]">
@@ -292,6 +504,47 @@ export const DetailPage: React.FC<DetailPageProps> = ({
               {eligibility.disclaimer}
             </p>
           </div>
+
+          {applyFlow.authenticity && (
+            <div className="elevated-card rounded-3xl p-6 space-y-3">
+              <div className="flex items-center gap-2">
+                {applyFlow.authenticity.verdict === 'official_pattern' ? (
+                  <ShieldCheck className="w-5 h-5 text-[#15803D]" />
+                ) : (
+                  <ShieldAlert className="w-5 h-5 text-[#B45309]" />
+                )}
+                <h3 className="font-display text-base font-bold text-[#211B35]">
+                  Authenticity Signals
+                </h3>
+              </div>
+              <p
+                className={`text-xs font-bold ${
+                  applyFlow.authenticity.verdict === 'official_pattern'
+                    ? 'text-[#15803D]'
+                    : applyFlow.authenticity.verdict === 'caution'
+                    ? 'text-[#B45309]'
+                    : 'text-[#B91C1C]'
+                }`}
+              >
+                {applyFlow.authenticity.verdict === 'official_pattern'
+                  ? 'Matches institutional domain patterns'
+                  : applyFlow.authenticity.verdict === 'caution'
+                  ? 'Verify independently before applying'
+                  : 'Risk indicators detected'}
+              </p>
+              <ul className="space-y-2 text-xs">
+                {applyFlow.authenticity.signals.map((sig) => (
+                  <li key={sig.label} className="text-[#211B35]">
+                    <span className="font-semibold">{sig.label}:</span>{' '}
+                    <span className="text-[#77718B]">{sig.detail}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="text-[11px] text-[#77718B] leading-relaxed">
+                {applyFlow.authenticity.caveat}
+              </p>
+            </div>
+          )}
         </aside>
       </div>
     </div>

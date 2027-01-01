@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity() {
                 val oppRepo = remember { OpportunityRepository(cache) }
                 val authRepo = remember { AuthRepository() }
                 val userSyncRepo = remember { UserSyncRepository() }
-                val updateManager = remember { UpdateManager(applicationContext) }
+                val updateManager = remember { UpdateManager(applicationContext, cache) }
 
                 GovCareerNavHost(
                     cache = cache,

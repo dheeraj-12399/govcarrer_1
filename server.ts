@@ -33,6 +33,11 @@ import {
   type VerifiedAdminContext,
 } from './server/adminApi.ts';
 import { registerPlatformRoutes } from './server/platformApi.ts';
+import {
+  getLiveExamsAsExamEvents,
+  registerExamCalendarRoutes,
+  startExamMonitorScheduler,
+} from './server/examCalendarEngine.ts';
 import type { UserRole } from './src/types/govcareer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -42,6 +47,24 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '1mb' }));
+
+// Convert malformed JSON request bodies to clean JSON 400 (never Express HTML error page)
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (
+    req.path.startsWith('/api/') &&
+    err instanceof SyntaxError &&
+    'status' in err &&
+    (err as { status?: number }).status === 400
+  ) {
+    res.status(400).setHeader('Content-Type', 'application/json; charset=utf-8').json({
+      ok: false,
+      error: 'Invalid JSON request payload.',
+      code: 'invalid_request_json',
+    });
+    return;
+  }
+  next(err);
+});
 
 // Security headers
 app.use((_req, res, next) => {
@@ -152,13 +175,17 @@ interface DecodedFirebaseClaims {
   firebase?: { sign_in_provider?: string };
 }
 
-async function verifyFirebaseIdToken(token: string): Promise<{
+async function verifyFirebaseIdToken(
+  token: string,
+  opts?: { requireEmailVerified?: boolean }
+): Promise<{
   claims: DecodedFirebaseClaims;
   uid: string;
   email: string;
   emailVerified: boolean;
   authProvider: 'google.com' | 'password' | 'other';
 } | { error: string; email?: string }> {
+  const requireEmailVerified = opts?.requireEmailVerified !== false;
   const parts = token.split('.');
   if (parts.length !== 3) {
     return { error: 'Invalid authentication token format.' };
@@ -189,10 +216,12 @@ async function verifyFirebaseIdToken(token: string): Promise<{
     payload.iss !== `https://securetoken.google.com/${FIREBASE_CONFIG.projectId}` ||
     !payload.exp ||
     payload.exp < nowSec ||
-    !payload.email_verified
+    (requireEmailVerified && !payload.email_verified)
   ) {
     return {
-      error: 'Expired, invalid, or unverified authentication token.',
+      error: requireEmailVerified
+        ? 'Expired, invalid, or unverified authentication token.'
+        : 'Expired or invalid authentication token.',
       email: payload.email ? normalizeEmail(payload.email) : undefined,
     };
   }
@@ -431,15 +460,25 @@ app.get('/api/upstream/sources', async (_req, res) => {
   }
 });
 
-// Public synchronized exams from upstream production registry
+// Public synchronized exams (verified live examination calendar — zero generic placeholders)
 app.get('/api/upstream/exams', async (_req, res) => {
   try {
-    await ensureInitialSync();
-    const exams = getSyncedExams();
-    res.json({ items: exams, total: exams.length });
+    await ensureInitialSync().catch(() => undefined);
+    const liveEvents = getLiveExamsAsExamEvents();
+    const isPlaceholder = (text: string) =>
+      /verify on|check official|see official portal|annual — check/i.test(text || '');
+    const upstreamNonPlaceholder = getSyncedExams().filter(
+      (ev) => ev.eventDate && !isPlaceholder(ev.eventDate) && !isPlaceholder(ev.instructions || '')
+    );
+    const merged = new Map<string, (typeof liveEvents)[number]>();
+    for (const ev of upstreamNonPlaceholder) merged.set(ev.id, ev);
+    for (const ev of liveEvents) merged.set(ev.id, ev);
+    const items = Array.from(merged.values());
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ items, total: items.length });
   } catch (err) {
     res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to fetch upstream exams.',
+      error: err instanceof Error ? err.message : 'Unable to fetch examination calendar.',
       items: [],
       total: 0,
     });
@@ -519,9 +558,15 @@ registerAdminRoutes(app, {
   getSyncStatus,
   getSyncedOpportunities,
   requireAdmin: verifyFirebaseAdmin,
+  verifyRegistrationToken: async (token: string) => {
+    const result = await verifyFirebaseIdToken(token, { requireEmailVerified: false });
+    if ('error' in result || !result.uid) return null;
+    return { uid: result.uid, email: result.email, emailVerified: result.emailVerified };
+  },
 });
 
 // Register unified platform routes (APK releases, sync manifest, announcements, FCM device/campaign staging)
+registerExamCalendarRoutes(app, { requireAdmin: verifyFirebaseAdmin });
 registerPlatformRoutes(app, {
   projectId: FIREBASE_CONFIG.projectId,
   databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
@@ -906,6 +951,340 @@ ${noticeText}`,
   }
 });
 
+// AI Natural-Language Job Alert Profile Draft Parser (user reviews & approves before activation)
+const ParseAlertProfileSchema = z.object({
+  description: z.string().min(8).max(1200),
+});
+
+app.post('/api/ai/parse-alert-profile', async (req, res) => {
+  const parsed = ParseAlertProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please describe the jobs you want alerts for (8–1200 characters).' });
+    return;
+  }
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error: 'AI alert setup is not configured on this server. Use the guided setup builder or add GEMINI_API_KEY in server secrets.',
+    });
+    return;
+  }
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: `Convert this Indian job seeker's natural-language alert request into a structured draft Job Alert profile JSON.
+Allowed careerFields IDs: central_govt, state_govt, psu, banking, railways, defence, police, healthcare, teaching, research, it_software, engineering, internships, corporate.
+Allowed sectors values: Central Government, State Government, PSU, Banking, Railways, Defence, Police & Uniformed, Healthcare, Education, Research & Science, Engineering & Technical, IT & Software, Internships & Apprenticeships.
+Rules:
+- Extract explicit or clearly implied targetRoles, includeKeywords, and excludeRoles.
+- Set allIndia: true only if the user indicates all-India / anywhere / nationwide or does not restrict geography.
+- Put Indian states/UTs in preferredStates and cities/districts in preferredCities.
+- Set remoteAllowed: true only if mentioned or clearly open to remote work.
+- Never fabricate qualifications, experience caps, or fake vacancies. Use "" for unspecified qualification and -1 for unspecified experienceMax.
+- Explain clearly in summary why each filter was chosen so the user can review before saving.
+
+User Request:
+${parsed.data.description}`,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            careerFields: { type: 'array', items: { type: 'string' } },
+            targetRoles: { type: 'array', items: { type: 'string' } },
+            includeKeywords: { type: 'array', items: { type: 'string' } },
+            excludeRoles: { type: 'array', items: { type: 'string' } },
+            sectors: { type: 'array', items: { type: 'string' } },
+            qualification: { type: 'string' },
+            experienceMax: { type: 'integer' },
+            allIndia: { type: 'boolean' },
+            preferredStates: { type: 'array', items: { type: 'string' } },
+            preferredCities: { type: 'array', items: { type: 'string' } },
+            remoteAllowed: { type: 'boolean' },
+            summary: { type: 'string' },
+          },
+          required: [
+            'name',
+            'careerFields',
+            'targetRoles',
+            'includeKeywords',
+            'excludeRoles',
+            'sectors',
+            'qualification',
+            'experienceMax',
+            'allIndia',
+            'preferredStates',
+            'preferredCities',
+            'remoteAllowed',
+            'summary',
+          ],
+        },
+      },
+    });
+    const raw = interaction.output_text?.trim() || '{}';
+    const draft = JSON.parse(raw);
+    res.json({
+      draft,
+      disclaimer: 'AI-generated draft only. Review and edit every field before activating your alert profile.',
+      model: 'gemini-helium',
+    });
+  } catch (err) {
+    console.error('Gemini parse-alert-profile error:', err);
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to parse alert profile description.',
+    });
+  }
+});
+
+// AI Career Discovery (Server-side Gemini Interactions API, fast model + strict timeout + honest disclaimer)
+const CareerDiscoverySchema = z.object({
+  education: z.string().trim().min(2).max(200),
+  degreeSpecialisation: z.string().trim().max(200).optional().default(''),
+  skills: z.string().trim().max(400).optional().default(''),
+  experience: z.string().trim().max(200).optional().default(''),
+  interests: z.string().trim().max(400).optional().default(''),
+  preferredSectors: z.array(z.string().trim().max(80)).max(12).optional().default([]),
+  careerGoals: z.string().trim().max(400).optional().default(''),
+  preferredLocations: z.string().trim().max(200).optional().default(''),
+});
+
+const CAREER_DISCOVERY_MODEL = 'gemini-3.5-flash-lite';
+const CAREER_DISCOVERY_TIMEOUT_MS = 25_000;
+
+function sanitizeOfficialUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+app.post('/api/ai/career-discovery', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+
+  const parsed = CareerDiscoverySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      error: 'Please enter your educational qualification (at least 2 characters) to explore career pathways.',
+      code: 'invalid_input',
+    });
+    return;
+  }
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      ok: false,
+      error: 'Career discovery is temporarily unavailable. Please try again.',
+      code: 'ai_not_configured',
+    });
+    return;
+  }
+  const d = parsed.data;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const interactionPromise = ai.interactions.create({
+      model: CAREER_DISCOVERY_MODEL,
+      input: `Suggest 4 to 6 realistic, structured career pathways in India across these sectors as relevant to the candidate: Central Government, State Government, Public Sector Undertakings (PSU), Banking, Railways, Defence, Healthcare, Teaching & Research, IT & Software, and Private Industry.
+
+Candidate profile:
+- Educational qualification: ${d.education}
+- Degree & specialisation: ${d.degreeSpecialisation || 'Not specified'}
+- Skills: ${d.skills || 'Not specified'}
+- Experience: ${d.experience || 'Fresher / Not specified'}
+- Interests: ${d.interests || 'Not specified'}
+- Preferred sectors: ${d.preferredSectors.length ? d.preferredSectors.join(', ') : 'Open to all sectors'}
+- Career goals: ${d.careerGoals || 'Not specified'}
+- Preferred locations: ${d.preferredLocations || 'All India'}
+
+CRITICAL ACCURACY RULES:
+- Never invent live vacancies, specific salary figures, cutoff scores, age limits, or official exam dates.
+- State general eligibility expectations honestly and instruct candidates to verify official notifications.
+- Provide official Indian portals only (e.g., https://upsc.gov.in, https://ssc.gov.in, https://ibps.in, https://nta.gov.in, https://indianrailways.gov.in, https://joinindianarmy.nic.in, https://ncs.gov.in). Leave officialSources empty rather than inventing a URL.
+- Keep each text field concise and actionable.`,
+      store: false,
+      generation_config: { thinking_level: 'minimal' },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            overview: { type: 'string' },
+            paths: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  sector: { type: 'string' },
+                  relevantRoles: { type: 'array', items: { type: 'string' } },
+                  whyItFits: { type: 'string' },
+                  typicalQualifications: { type: 'string' },
+                  relevantExamsOrRoutes: { type: 'string' },
+                  coreSkills: { type: 'array', items: { type: 'string' } },
+                  learningRoadmap: { type: 'array', items: { type: 'string' } },
+                  careerProgression: { type: 'string' },
+                  officialSources: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string' },
+                        url: { type: 'string' },
+                      },
+                      required: ['name', 'url'],
+                    },
+                  },
+                  suggestedAlertRoles: { type: 'array', items: { type: 'string' } },
+                },
+                required: [
+                  'title',
+                  'sector',
+                  'relevantRoles',
+                  'whyItFits',
+                  'typicalQualifications',
+                  'relevantExamsOrRoutes',
+                  'coreSkills',
+                  'learningRoadmap',
+                  'careerProgression',
+                  'officialSources',
+                  'suggestedAlertRoles',
+                ],
+              },
+            },
+          },
+          required: ['overview', 'paths'],
+        },
+      },
+    });
+
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('CAREER_DISCOVERY_TIMEOUT')), CAREER_DISCOVERY_TIMEOUT_MS);
+    });
+
+    const interaction = await Promise.race([interactionPromise, timeoutPromise]);
+    const raw = interaction.output_text?.trim() || '';
+    if (!raw) {
+      res.status(502).json({
+        ok: false,
+        error: 'Career discovery is temporarily unavailable. Please try again.',
+        code: 'empty_model_output',
+      });
+      return;
+    }
+
+    let result: { overview?: unknown; paths?: unknown };
+    try {
+      result = JSON.parse(raw) as { overview?: unknown; paths?: unknown };
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Career discovery is temporarily unavailable. Please try again.',
+        code: 'malformed_model_output',
+      });
+      return;
+    }
+
+    if (!Array.isArray(result.paths) || result.paths.length === 0) {
+      res.status(502).json({
+        ok: false,
+        error: 'Career discovery is temporarily unavailable. Please try again.',
+        code: 'empty_pathways',
+      });
+      return;
+    }
+
+    const normalizedPaths = result.paths.slice(0, 6).map((rawPath) => {
+      const p = (rawPath && typeof rawPath === 'object' ? rawPath : {}) as Record<string, unknown>;
+      const toStrings = (val: unknown) =>
+        Array.isArray(val) ? val.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8) : [];
+      const sources = Array.isArray(p.officialSources)
+        ? p.officialSources
+            .map((s) => {
+              const obj = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
+              const url = sanitizeOfficialUrl(obj.url);
+              const name = String(obj.name || '').trim();
+              return url && name ? { name: name.slice(0, 120), url } : null;
+            })
+            .filter((s): s is { name: string; url: string } => s !== null)
+            .slice(0, 4)
+        : [];
+      const learningRoadmap = toStrings(p.learningRoadmap);
+      return {
+        title: String(p.title || '').trim(),
+        sector: String(p.sector || '').trim(),
+        relevantRoles: toStrings(p.relevantRoles),
+        whyItFits: String(p.whyItFits || '').trim(),
+        typicalQualifications: String(p.typicalQualifications || '').trim(),
+        relevantExamsOrRoutes: String(p.relevantExamsOrRoutes || '').trim(),
+        coreSkills: toStrings(p.coreSkills),
+        learningRoadmap,
+        learningAreas: learningRoadmap,
+        careerProgression: String(p.careerProgression || '').trim(),
+        officialSources: sources,
+        suggestedAlertRoles: toStrings(p.suggestedAlertRoles),
+      };
+    }).filter((p) => p.title && p.sector);
+
+    if (normalizedPaths.length === 0) {
+      res.status(502).json({
+        ok: false,
+        error: 'Career discovery is temporarily unavailable. Please try again.',
+        code: 'empty_pathways',
+      });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      overview: typeof result.overview === 'string' ? result.overview.trim() : '',
+      paths: normalizedPaths,
+      disclaimer:
+        'AI-generated career exploration guidance only — not official eligibility certification, live vacancy confirmation, salary guarantee, or employment guarantee. Always verify official notifications on conducting-authority portals.',
+      model: CAREER_DISCOVERY_MODEL,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.message === 'CAREER_DISCOVERY_TIMEOUT';
+    console.error('Gemini career-discovery error:', isTimeout ? 'Request timed out' : (err instanceof Error ? err.message : String(err)));
+    res.status(isTimeout ? 504 : 502).json({
+      ok: false,
+      error: 'Career discovery is temporarily unavailable. Please try again.',
+      code: isTimeout ? 'ai_timeout' : 'ai_provider_error',
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+});
+
+// Guarantee NO unmatched /api/* route or runtime error ever falls through to Vite/SPA HTML
+app.use('/api', (req, res) => {
+  res.status(404).setHeader('Content-Type', 'application/json; charset=utf-8').json({
+    ok: false,
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+    code: 'api_not_found',
+  });
+});
+
+app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Unhandled /api error:', err instanceof Error ? err.message : String(err));
+  res.status(500).setHeader('Content-Type', 'application/json; charset=utf-8').json({
+    ok: false,
+    error: 'An unexpected server error occurred. Please try again.',
+    code: 'internal_server_error',
+  });
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -955,6 +1334,7 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`GovCareer server listening on http://localhost:${PORT}`);
     startUpstreamScheduler();
+    startExamMonitorScheduler();
   });
 }
 

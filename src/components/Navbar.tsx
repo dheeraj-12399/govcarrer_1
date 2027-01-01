@@ -18,17 +18,19 @@ import { PWAInstallButton } from './PWAUI';
 interface NavbarProps {
   activeView: AppView;
   onNavigate: (view: AppView) => void;
+  compareCount?: number;
 }
 
 const DESKTOP_LINKS: { label: string; view: AppView }[] = [
   { label: 'Explore', view: 'explore' },
+  { label: 'Alerts', view: 'alerts' },
   { label: 'Eligibility', view: 'eligibility' },
   { label: 'Exams', view: 'exams' },
   { label: 'Results', view: 'results' },
   { label: 'Prep', view: 'prep' },
 ];
 
-export const Navbar: React.FC<NavbarProps> = ({ activeView, onNavigate }) => {
+export const Navbar: React.FC<NavbarProps> = ({ activeView, onNavigate, compareCount = 0 }) => {
   const { user, profile, isAdmin, signOut, signingOut, signOutError } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -113,6 +115,15 @@ export const Navbar: React.FC<NavbarProps> = ({ activeView, onNavigate }) => {
 
           {/* Right Action */}
           <div className="flex items-center gap-2 shrink-0">
+            {compareCount > 0 && (
+              <button
+                type="button"
+                onClick={() => go('compare')}
+                className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#F3EEFF] hover:bg-[#E7DEFF] text-[#7050D8] text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                Compare ({compareCount})
+              </button>
+            )}
             <div className="hidden md:block">
               <PWAInstallButton compact />
             </div>
@@ -195,6 +206,8 @@ export const Navbar: React.FC<NavbarProps> = ({ activeView, onNavigate }) => {
                 { label: 'Exam Calendar', view: 'exams' as AppView },
                 { label: 'Results Centre', view: 'results' as AppView },
                 { label: 'Exam Preparation', view: 'prep' as AppView },
+                { label: 'My Job Alerts', view: 'alerts' as AppView },
+                { label: `Compare (${compareCount})`, view: 'compare' as AppView },
                 { label: 'Career Tools', view: 'tools' as AppView },
                 { label: 'Official Sources', view: 'sources' as AppView },
                 { label: 'Android App (APK)', view: 'app_download' as AppView },

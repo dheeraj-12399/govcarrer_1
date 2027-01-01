@@ -439,7 +439,7 @@ function normalizeUpstreamExam(ev: z.infer<typeof UpstreamExamSchema>): ExamEven
     type: typeGuess,
     category: (ev.category || '').slice(0, 60),
     state: 'All India',
-    eventDate: (ev.expectedDate || ev.stage || 'See official portal').slice(0, 30),
+    eventDate: (ev.expectedDate || 'Not yet announced by the conducting authority.').slice(0, 80),
     officialUrl: sanitizeSafeHref(ev.officialUrl) || DEFAULT_UPSTREAM_URL,
     instructions: [ev.stage, ev.notes].filter(Boolean).join(' · ').slice(0, 600),
     verificationStatus: ev.isConfirmed ? 'verified' : 'published',

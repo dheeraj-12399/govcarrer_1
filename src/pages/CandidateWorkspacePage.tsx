@@ -1,11 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import {
+  BarChart3,
+  Bell,
+  BellRing,
   Bookmark,
+  CheckCheck,
   CheckCircle2,
   ClipboardList,
   LayoutDashboard,
   LogOut,
   Plus,
+  RefreshCw,
   Save,
   Trash2,
   User,
@@ -20,15 +25,23 @@ import { evaluateEligibility } from '../lib/eligibility';
 import {
   createApplication,
   deleteApplication,
+  fetchAlertProfiles,
   fetchApplications,
+  fetchNotificationPrefs,
+  fetchNotifications,
   fetchPrepAttempts,
+  markAllNotificationsRead,
+  markNotificationRead,
   removeSavedJob,
+  syncMatchedNotifications,
   updateApplication,
 } from '../services/firestoreService';
 import type {
   ApplicationItem,
   ApplicationStatus,
   AppView,
+  JobAlertProfile,
+  NotificationItem,
   PrepAttempt,
   Recruitment,
   ReservationCategory,
@@ -75,9 +88,13 @@ export const CandidateWorkspacePage: React.FC<CandidateWorkspacePageProps> = ({
     resendVerificationEmail,
     refreshProfile,
   } = useAuth();
-  const [tab, setTab] = useState(initialTab);
+  const [tab, setTab] = useState<'dashboard' | 'saved' | 'tracker' | 'notifications' | 'analytics' | 'profile'>(initialTab);
   const [apps, setApps] = useState<ApplicationItem[]>([]);
   const [attempts, setAttempts] = useState<PrepAttempt[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [alertProfiles, setAlertProfiles] = useState<JobAlertProfile[]>([]);
+  const [notifFilter, setNotifFilter] = useState<'all' | 'unread' | 'missed'>('all');
+  const [syncingInbox, setSyncingInbox] = useState(false);
   const [loading, setLoading] = useState(false);
   const [verifyNotice, setVerifyNotice] = useState('');
 
@@ -110,13 +127,38 @@ export const CandidateWorkspacePage: React.FC<CandidateWorkspacePageProps> = ({
   useEffect(() => {
     if (!user) return;
     setLoading(true);
-    Promise.all([fetchApplications(user.uid), fetchPrepAttempts(user.uid)])
-      .then(([a, p]) => {
+    Promise.all([
+      fetchApplications(user.uid),
+      fetchPrepAttempts(user.uid),
+      fetchNotifications(user.uid).catch(() => [] as NotificationItem[]),
+      fetchAlertProfiles(user.uid).catch(() => [] as JobAlertProfile[]),
+      fetchNotificationPrefs(user.uid),
+    ])
+      .then(async ([a, p, n, profs, prefs]) => {
         setApps(a);
         setAttempts(p);
+        setNotifications(n);
+        setAlertProfiles(profs);
+        if (recruitments.length > 0 && profs.some((pr) => pr.enabled) && prefs.masterEnabled) {
+          try {
+            const res = await syncMatchedNotifications({
+              userId: user.uid,
+              recruitments,
+              profiles: profs,
+              applications: a,
+              prefs,
+              existingNotifications: n,
+            });
+            if (res.created > 0) {
+              setNotifications(await fetchNotifications(user.uid));
+            }
+          } catch {
+            // Non-blocking sync failure (e.g. unverified email)
+          }
+        }
       })
       .finally(() => setLoading(false));
-  }, [user]);
+  }, [user, recruitments]);
 
   useEffect(() => {
     if (!profile) return;
@@ -272,6 +314,12 @@ export const CandidateWorkspacePage: React.FC<CandidateWorkspacePageProps> = ({
           { id: 'dashboard' as const, label: 'Overview', icon: LayoutDashboard },
           { id: 'saved' as const, label: `Saved (${savedJobs.length})`, icon: Bookmark },
           { id: 'tracker' as const, label: `Tracker (${apps.length})`, icon: ClipboardList },
+          {
+            id: 'notifications' as const,
+            label: `Inbox (${notifications.filter((n) => !n.isRead).length})`,
+            icon: Bell,
+          },
+          { id: 'analytics' as const, label: 'Analytics', icon: BarChart3 },
           { id: 'profile' as const, label: 'Profile', icon: User },
         ].map((t) => {
           const Icon = t.icon;
@@ -288,6 +336,14 @@ export const CandidateWorkspacePage: React.FC<CandidateWorkspacePageProps> = ({
             </button>
           );
         })}
+        <button
+          type="button"
+          onClick={() => onNavigate('alerts')}
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-[#7050D8] hover:bg-white/70 cursor-pointer"
+        >
+          <BellRing className="w-3.5 h-3.5" />
+          My Job Alerts ({alertProfiles.filter((p) => p.enabled).length})
+        </button>
       </div>
 
       {tab === 'dashboard' && (
@@ -508,6 +564,236 @@ export const CandidateWorkspacePage: React.FC<CandidateWorkspacePageProps> = ({
           )}
         </div>
       )}
+
+      {tab === 'notifications' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5 p-1 rounded-xl bg-[#F3EEFF]">
+              {[
+                { id: 'all' as const, label: `All (${notifications.length})` },
+                { id: 'unread' as const, label: `Unread (${notifications.filter((n) => !n.isRead).length})` },
+                { id: 'missed' as const, label: `Missed Opportunities (${notifications.filter((n) => n.missed).length})` },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  onClick={() => setNotifFilter(f.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    notifFilter === f.id ? 'bg-white text-[#7050D8] shadow-sm' : 'text-[#77718B]'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                disabled={syncingInbox}
+                onClick={async () => {
+                  setSyncingInbox(true);
+                  try {
+                    const prefs = await fetchNotificationPrefs(user.uid);
+                    await syncMatchedNotifications({
+                      userId: user.uid,
+                      recruitments,
+                      profiles: alertProfiles,
+                      applications: apps,
+                      prefs,
+                      existingNotifications: notifications,
+                    });
+                    setNotifications(await fetchNotifications(user.uid));
+                  } finally {
+                    setSyncingInbox(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#D9C8FF] text-xs font-semibold text-[#211B35] cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-[#7050D8] ${syncingInbox ? 'animate-spin' : ''}`} />
+                Refresh Matches
+              </button>
+              {notifications.some((n) => !n.isRead) && (
+                <button
+                  onClick={async () => {
+                    const unreadIds = notifications.filter((n) => !n.isRead).map((n) => n.id);
+                    await markAllNotificationsRead(user.uid, unreadIds);
+                    setNotifications(await fetchNotifications(user.uid));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#F3EEFF] text-xs font-semibold text-[#7050D8] cursor-pointer"
+                >
+                  <CheckCheck className="w-3.5 h-3.5" />
+                  Mark All Read
+                </button>
+              )}
+            </div>
+          </div>
+
+          {(() => {
+            const visible = notifications.filter((n) => {
+              if (notifFilter === 'unread') return !n.isRead;
+              if (notifFilter === 'missed') return Boolean(n.missed);
+              return true;
+            });
+            if (visible.length === 0) {
+              return (
+                <div className="elevated-card rounded-3xl p-10 text-center">
+                  <Bell className="w-8 h-8 text-[#B69AFF] mx-auto mb-3" />
+                  <h3 className="text-base font-bold text-[#211B35]">No notifications in this view</h3>
+                  <p className="mt-1 text-sm text-[#77718B]">
+                    Configure My Job Alerts to receive instant deduplicated alerts and missed-opportunity recovery digests here.
+                  </p>
+                  <button
+                    onClick={() => onNavigate('alerts')}
+                    className="mt-4 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Open My Job Alerts
+                  </button>
+                </div>
+              );
+            }
+            return (
+              <div className="elevated-card rounded-3xl overflow-hidden divide-y divide-[#7050D8]/10">
+                {visible.map((n) => {
+                  const recMatch = n.linkRecId ? recruitments.find((r) => r.id === n.linkRecId) : undefined;
+                  return (
+                    <div
+                      key={n.id}
+                      className={`p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-3 ${
+                        n.isRead ? 'bg-white' : 'bg-[#F8F5FF]'
+                      }`}
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                          {!n.isRead && <span className="w-2 h-2 rounded-full bg-[#7050D8]" />}
+                          {n.missed && <span className="text-[#B45309]">Missed Opportunity</span>}
+                          {n.orgName && <span className="text-[#7050D8]">{n.orgName}</span>}
+                          {n.deadline && <span className="text-[#77718B]">· Deadline: {n.deadline}</span>}
+                        </div>
+                        <p className="text-sm font-bold text-[#211B35]">{n.title}</p>
+                        <p className="text-xs text-[#77718B] leading-relaxed">{n.body}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {recMatch && (
+                          <button
+                            onClick={async () => {
+                              if (!n.isRead) {
+                                await markNotificationRead(user.uid, n.id);
+                                setNotifications(await fetchNotifications(user.uid));
+                              }
+                              onOpenRecruitment(recMatch);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#F3EEFF] text-[#7050D8] text-xs font-semibold cursor-pointer"
+                          >
+                            View Job
+                          </button>
+                        )}
+                        {!n.isRead && (
+                          <button
+                            onClick={async () => {
+                              await markNotificationRead(user.uid, n.id);
+                              setNotifications(await fetchNotifications(user.uid));
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white border border-[#D9C8FF] text-[#77718B] text-xs font-semibold cursor-pointer"
+                          >
+                            Mark Read
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
+      {tab === 'analytics' && (() => {
+        const appliedCount = apps.filter((a) =>
+          ['applied', 'correction', 'admit_card', 'exam_done', 'result_awaited', 'shortlisted', 'selected'].includes(a.status)
+        ).length;
+        const avgScore =
+          attempts.length > 0
+            ? Math.round(attempts.reduce((sum, x) => sum + (x.scorePercent || 0), 0) / attempts.length)
+            : null;
+        const byStatus = APP_STATUS_OPTIONS.map((opt) => ({
+          label: opt.label,
+          count: apps.filter((a) => a.status === opt.value).length,
+        })).filter((s) => s.count > 0);
+        return (
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="elevated-card rounded-2xl p-5">
+                <p className="text-xs text-[#77718B]">Confirmed Applications</p>
+                <p className="mt-1 font-display text-2xl font-bold text-[#15803D] font-mono-num">{appliedCount}</p>
+              </div>
+              <div className="elevated-card rounded-2xl p-5">
+                <p className="text-xs text-[#77718B]">Active Alert Profiles</p>
+                <p className="mt-1 font-display text-2xl font-bold text-[#7050D8] font-mono-num">
+                  {alertProfiles.filter((p) => p.enabled).length}
+                </p>
+              </div>
+              <div className="elevated-card rounded-2xl p-5">
+                <p className="text-xs text-[#77718B]">Unread Alerts</p>
+                <p className="mt-1 font-display text-2xl font-bold text-[#211B35] font-mono-num">
+                  {notifications.filter((n) => !n.isRead).length}
+                </p>
+              </div>
+              <div className="elevated-card rounded-2xl p-5">
+                <p className="text-xs text-[#77718B]">Avg Practice Score</p>
+                <p className="mt-1 font-display text-2xl font-bold text-[#211B35] font-mono-num">
+                  {avgScore !== null ? `${avgScore}%` : '—'}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="elevated-card rounded-3xl p-6 space-y-3">
+                <h2 className="font-display text-lg font-bold text-[#211B35]">Application Stage Breakdown</h2>
+                {byStatus.length === 0 ? (
+                  <p className="text-xs text-[#77718B]">No tracked applications recorded yet.</p>
+                ) : (
+                  <ul className="space-y-2.5">
+                    {byStatus.map((row) => (
+                      <li key={row.label} className="space-y-1">
+                        <div className="flex justify-between text-xs font-semibold">
+                          <span className="text-[#211B35]">{row.label}</span>
+                          <span className="font-mono-num text-[#7050D8]">{row.count}</span>
+                        </div>
+                        <div className="h-2 rounded-full bg-[#F3EEFF] overflow-hidden">
+                          <div
+                            className="h-full bg-[#7050D8] rounded-full"
+                            style={{ width: `${Math.max(8, Math.round((row.count / Math.max(1, apps.length)) * 100))}%` }}
+                          />
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="elevated-card rounded-3xl p-6 space-y-3">
+                <h2 className="font-display text-lg font-bold text-[#211B35]">Your Real Activity Summary</h2>
+                <p className="text-xs text-[#77718B] leading-relaxed">
+                  All figures above are computed directly from your Firestore workspace records ({savedJobs.length} saved, {apps.length} tracked, {attempts.length} practice quizzes, {notifications.length} alert notifications).
+                </p>
+                <div className="pt-2 flex flex-wrap gap-2">
+                  <button
+                    onClick={() => onNavigate('alerts')}
+                    className="px-4 py-2 rounded-xl bg-[#F3EEFF] text-[#7050D8] text-xs font-semibold cursor-pointer"
+                  >
+                    Manage Alerts
+                  </button>
+                  <button
+                    onClick={() => onNavigate('prep')}
+                    className="px-4 py-2 rounded-xl bg-white border border-[#D9C8FF] text-[#211B35] text-xs font-semibold cursor-pointer"
+                  >
+                    Practice More
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {tab === 'profile' && (
         <form onSubmit={handleSaveProfile} className="max-w-2xl elevated-card rounded-3xl p-6 sm:p-8 space-y-5">

@@ -52,7 +52,7 @@ class GovCareerMessagingService : FirebaseMessagingService() {
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notification = NotificationCompat.Builder(this, channelId)
+        val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(body)
@@ -60,8 +60,21 @@ class GovCareerMessagingService : FirebaseMessagingService() {
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pending)
-            .build()
+
+        if (category == "app_update") {
+            val updateIntent = Intent(Intent.ACTION_VIEW, Uri.parse("govcareer://update"), this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val updatePending = PendingIntent.getActivity(
+                this,
+                requestCode + 1,
+                updateIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(android.R.drawable.stat_sys_download, "Update Now", updatePending)
+        }
+
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(requestCode, notification)
+        manager.notify(requestCode, builder.build())
     }
 }

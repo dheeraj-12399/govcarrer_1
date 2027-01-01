@@ -315,11 +315,23 @@ fun AuthScreen(
 fun UpdateGateScreen(
     release: LatestReleaseMeta,
     mandatory: Boolean,
+    installedVersionName: String,
+    installedVersionCode: Long,
     progress: Float?,
+    statusNote: String?,
     errorMsg: String?,
+    needsInstallPermission: Boolean,
+    awaitingInstallReturn: Boolean,
     onDownloadUpdate: () -> Unit,
+    onGrantInstallPermission: () -> Unit,
+    onCheckAgain: () -> Unit,
     onDismissOptional: () -> Unit
 ) {
+    // Strictly block back navigation when a mandatory update gate is active
+    androidx.activity.compose.BackHandler(enabled = mandatory) {
+        // Intentionally consumed: user must install the required update to proceed.
+    }
+
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             modifier = Modifier.fillMaxSize().padding(28.dp),
@@ -342,15 +354,40 @@ fun UpdateGateScreen(
                 textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.height(6.dp))
-            Text("GovCareer v${release.versionName}", color = BrandViolet, fontWeight = FontWeight.SemiBold)
+            Text(
+                "GovCareer v${release.versionName} (code ${release.versionCode})",
+                color = BrandViolet,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                "Installed: v$installedVersionName (code $installedVersionCode)",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted
+            )
             Spacer(modifier = Modifier.height(14.dp))
-            Text(release.releaseNotes, style = MaterialTheme.typography.bodyMedium, color = TextMuted, textAlign = TextAlign.Center)
-            if (release.sha256.isNotBlank()) {
+            Text(
+                release.releaseNotes.ifBlank { "Update to continue using GovCareer securely." },
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextMuted,
+                textAlign = TextAlign.Center
+            )
+            if (statusNote != null) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    "Verified SHA-256: ${release.sha256.take(18)}…",
+                    statusNote,
                     style = MaterialTheme.typography.bodySmall,
-                    color = TextMuted
+                    color = TextMuted,
+                    textAlign = TextAlign.Center
+                )
+            }
+            if (awaitingInstallReturn) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    "If you cancelled or paused installation, tap Retry Download or Check Again after updating.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted,
+                    textAlign = TextAlign.Center
                 )
             }
             progress?.let {
@@ -365,10 +402,21 @@ fun UpdateGateScreen(
                 Text("${(it * 100).toInt()}% downloaded…", style = MaterialTheme.typography.bodySmall)
             }
             errorMsg?.let {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Text(it, color = StatusError, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
             }
             Spacer(modifier = Modifier.height(24.dp))
+            if (needsInstallPermission) {
+                Button(
+                    onClick = onGrantInstallPermission,
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandViolet)
+                ) {
+                    Text("Allow App Updates")
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
             Button(
                 onClick = onDownloadUpdate,
                 enabled = progress == null,
@@ -376,10 +424,19 @@ fun UpdateGateScreen(
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BrandViolet)
             ) {
-                Text("Download & Verify Update")
+                Text(
+                    when {
+                        progress != null -> "Downloading…"
+                        errorMsg != null || awaitingInstallReturn -> "Retry Download"
+                        else -> "Download & Install Update"
+                    }
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            TextButton(onClick = onCheckAgain, enabled = progress == null) {
+                Text("Check Again", color = BrandViolet)
             }
             if (!mandatory) {
-                Spacer(modifier = Modifier.height(8.dp))
                 TextButton(onClick = onDismissOptional) { Text("Later", color = TextMuted) }
             }
         }

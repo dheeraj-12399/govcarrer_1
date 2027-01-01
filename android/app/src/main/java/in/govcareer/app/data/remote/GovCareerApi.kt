@@ -4,8 +4,10 @@ import com.google.firebase.auth.FirebaseAuth
 import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
 import in.govcareer.app.BuildConfig
 import in.govcareer.app.data.model.AnnouncementsResponse
+import in.govcareer.app.data.model.AppVersionResponse
 import in.govcareer.app.data.model.DeviceRegistrationRequest
 import in.govcareer.app.data.model.ExamsResponse
+import in.govcareer.app.data.model.LiveExamsResponse
 import in.govcareer.app.data.model.OpportunitiesResponse
 import in.govcareer.app.data.model.SourcesResponse
 import in.govcareer.app.data.model.SyncManifest
@@ -40,8 +42,19 @@ interface GovCareerApi {
     @GET("api/upstream/exams")
     suspend fun getExams(): ExamsResponse
 
+    @GET("api/exams/live")
+    suspend fun getLiveExams(
+        @Query("authority") authority: String? = null,
+        @Query("category") category: String? = null
+    ): LiveExamsResponse
+
     @GET("api/app/sync/manifest")
     suspend fun getSyncManifest(): SyncManifest
+
+    @GET("api/app/version")
+    suspend fun getAppVersion(
+        @Query("refresh") refresh: String = "1"
+    ): AppVersionResponse
 
     @GET("api/content/announcements")
     suspend fun getAnnouncements(): AnnouncementsResponse

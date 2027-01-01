@@ -245,6 +245,198 @@ export interface UpstreamSyncStatus {
   logs: UpstreamSyncLogEntry[];
 }
 
+export type ExamScheduleStatus =
+  | 'CONFIRMED'
+  | 'TENTATIVE'
+  | 'APPLICATION OPEN'
+  | 'APPLICATION CLOSING SOON'
+  | 'ADMIT CARD AVAILABLE'
+  | 'EXAMINATION SCHEDULED'
+  | 'RESULT DECLARED'
+  | 'NOT YET ANNOUNCED'
+  | 'POSTPONED'
+  | 'CANCELLED';
+
+export type ExamDateCertainty = 'confirmed' | 'tentative' | 'unannounced' | 'postponed' | 'cancelled';
+
+export interface ExamDateHistoryEntry {
+  id: string;
+  field: string;
+  label: string;
+  oldValue: string;
+  newValue: string;
+  changedAt: string;
+  changedBy: string;
+  sourceUrl: string;
+  reason: string;
+  wasApproved: boolean;
+}
+
+export interface ExamMilestoneInfo {
+  label: string;
+  dateText: string;
+  startDate?: string;
+  endDate?: string;
+  certainty: ExamDateCertainty;
+}
+
+export interface LiveExaminationRecord {
+  id: string;
+  name: string;
+  shortName: string;
+  yearSession: string;
+  conductingAuthority: string;
+  authorityKey: string;
+  category: string;
+  qualifications: string[];
+  officialNotificationDate: string;
+  applicationStartDate: string;
+  applicationEndDate: string;
+  applicationWindowText: string;
+  lateApplicationWindowText: string;
+  correctionWindowText: string;
+  correctionStartDate: string;
+  correctionEndDate: string;
+  admitCardDate: string;
+  admitCardStatus: ExamDateCertainty;
+  examStartDate: string;
+  examEndDate: string;
+  examDatesText: string;
+  examCertainty: ExamDateCertainty;
+  answerKeyDate: string;
+  answerKeyStatus: ExamDateCertainty;
+  resultDate: string;
+  resultStatus: ExamDateCertainty;
+  officialNotificationUrl: string;
+  officialApplicationUrl: string;
+  officialCalendarUrl: string;
+  verificationStatus: 'confirmed' | 'tentative' | 'pending_review' | 'unannounced';
+  scheduleStatus: ExamScheduleStatus;
+  lastVerifiedAt: string;
+  lastCheckedAt: string;
+  sourcePublicationDate: string;
+  lastSourceUpdate: string;
+  sourceDocumentHash: string;
+  scheduleRevised: boolean;
+  revisionNote: string;
+  instructions: string;
+  notAnnouncedReason: string;
+  isPostponed?: boolean;
+  isCancelled?: boolean;
+  pendingAdminReview: boolean;
+  isAiExtracted: boolean;
+  dateHistory: ExamDateHistoryEntry[];
+  syllabusTopics: string[];
+  nextImportantLabel?: string;
+  nextImportantDate?: string;
+  daysUntilNext?: number | null;
+}
+
+export interface ExamSourceRegistryItem {
+  id: string;
+  name: string;
+  authority: string;
+  authorityKey: string;
+  category: string;
+  url: string;
+  tier: '30m' | '2h' | '24h';
+  respectsRobotsTxt: boolean;
+  verificationPolicy: string;
+  lastCheckedAt: string | null;
+  lastSuccessAt: string | null;
+  lastHttpStatus: number;
+  lastContentHash: string;
+  consecutiveFailures: number;
+  lastError: string;
+  robotsAllowed: boolean | null;
+  noticesDetectedCount: number;
+}
+
+export interface ExamNoticeDetection {
+  id: string;
+  examId: string | null;
+  examName: string;
+  yearSession: string;
+  authority: string;
+  sourceUrl: string;
+  detectedAt: string;
+  documentHash: string;
+  noticeKind: 'new' | 'revised' | 'postponed' | 'cancelled' | 'reminder' | 'unknown';
+  extractionMethod: 'gemini_ai' | 'deterministic_parser';
+  status: 'pending_review' | 'approved' | 'rejected' | 'duplicate';
+  summary: string;
+  extractedDates: {
+    officialNotificationDate?: string;
+    applicationStartDate?: string;
+    applicationEndDate?: string;
+    correctionWindowText?: string;
+    admitCardDate?: string;
+    examDatesText?: string;
+    examStartDate?: string;
+    examEndDate?: string;
+    answerKeyDate?: string;
+    resultDate?: string;
+  };
+  proposedChanges: Array<{
+    field: string;
+    label: string;
+    oldValue: string;
+    newValue: string;
+  }>;
+  reviewedBy?: string;
+  reviewedAt?: string;
+}
+
+export interface ExamNotificationQueueItem {
+  id: string;
+  dedupeKey: string;
+  examId: string;
+  examName: string;
+  eventType:
+    | 'new_notification'
+    | 'application_open'
+    | 'deadline_approaching'
+    | 'deadline_extended'
+    | 'schedule_revised'
+    | 'admit_card'
+    | 'answer_key'
+    | 'result'
+    | 'postponed'
+    | 'cancelled';
+  title: string;
+  body: string;
+  deepLink: string;
+  status: 'queued' | 'sent' | 'failed' | 'skipped_fcm_disabled';
+  attempts: number;
+  createdAt: string;
+  lastError?: string;
+}
+
+export interface ExamCalendarMonitorSnapshot {
+  totalSources: number;
+  healthySources: number;
+  failedSources: number;
+  lastRunAt: string | null;
+  lastFullRefreshAt: string | null;
+  newlyDetectedNotices: number;
+  pendingVerification: number;
+  confirmedScheduleChanges: number;
+  extractionFailures: number;
+  duplicatesSkipped: number;
+  notificationsQueued: number;
+  notificationsSent: number;
+  schedulerActive: boolean;
+  scheduleTargets: {
+    highPriorityMinutes: number;
+    noticeCheckHours: number;
+    fullRefreshHours: number;
+  };
+  sources: ExamSourceRegistryItem[];
+  detections: ExamNoticeDetection[];
+  notificationQueue: ExamNotificationQueueItem[];
+  exams: LiveExaminationRecord[];
+}
+
 export interface ExamEvent {
   id: string;
   orgName: string;
@@ -257,6 +449,12 @@ export interface ExamEvent {
   instructions?: string;
   verificationStatus: 'pending_review' | 'verified' | 'published';
   createdBy: string;
+  scheduleStatus?: ExamScheduleStatus;
+  applicationWindow?: string;
+  examDateLabel?: string;
+  resultDateLabel?: string;
+  lastVerifiedAt?: string;
+  scheduleRevised?: boolean;
   createdAt?: Timestamp | Date;
   updatedAt?: Timestamp | Date;
 }
@@ -287,15 +485,66 @@ export interface ApplicationItem {
   updatedAt?: Timestamp | Date;
 }
 
+export type NotificationCategoryKey =
+  | 'new_matching_jobs'
+  | 'urgent_deadlines'
+  | 'deadline_extensions'
+  | 'missed_opportunities'
+  | 'admit_cards'
+  | 'answer_keys'
+  | 'results'
+  | 'interviews'
+  | 'application_updates'
+  | 'platform_announcements';
+
 export interface NotificationItem {
   id: string;
   userId: string;
   title: string;
   body: string;
   type: string;
+  category?: NotificationCategoryKey;
   linkRecId?: string;
+  orgName?: string;
+  matchedProfileNames?: string[];
+  matchReason?: string;
+  deadline?: string;
+  missed?: boolean;
+  publishedAt?: string;
   isRead: boolean;
   createdAt?: Timestamp | Date;
+}
+
+export interface JobAlertProfile {
+  id: string;
+  userId: string;
+  name: string;
+  enabled: boolean;
+  careerFields: string[];
+  targetRoles: string[];
+  includeKeywords: string[];
+  excludeRoles: string[];
+  sectors: string[];
+  qualification: string;
+  experienceMax?: number;
+  allIndia: boolean;
+  preferredStates: string[];
+  preferredCities: string[];
+  remoteAllowed: boolean;
+  createdVia: 'guided' | 'ai_assisted';
+  createdAt?: Timestamp | Date | string;
+  updatedAt?: Timestamp | Date | string;
+}
+
+export interface NotificationPreferences {
+  userId: string;
+  masterEnabled: boolean;
+  pushOptIn: boolean;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  categories: Record<NotificationCategoryKey, boolean>;
+  updatedAt?: Timestamp | Date | string;
 }
 
 export interface PrepAttempt {
@@ -372,23 +621,51 @@ export interface AdminUserRecord extends UserProfile {
   applicationCount: number;
   profileCompletion: number;
   authProvider: 'google.com' | 'password' | 'other';
+  providerIds?: string[];
+  disabled?: boolean;
+  lastSignInAt?: string | null;
+  inFirebaseAuth?: boolean;
+  profileMissingInFirestore?: boolean;
+  nameUnavailable?: boolean;
+  emailUnavailable?: boolean;
+  emailVerificationUnavailable?: boolean;
+  providerUnavailable?: boolean;
+  profileIncomplete?: boolean;
   accountStatus: 'active' | 'suspended';
   emailVerified: boolean;
   isAllowlistedSuperAdmin: boolean;
 }
 
 export interface AdminDashboardMetrics {
-  totalUsers: number;
-  activeUsers: number;
-  newToday: number;
-  newThisWeek: number;
-  newThisMonth: number;
-  verifiedEmailUsers: number;
-  googleUsers: number;
-  passwordUsers: number;
+  totalUsers: number | null;
+  activeUsers: number | null;
+  newToday: number | null;
+  newThisWeek: number | null;
+  newThisMonth: number | null;
+  verifiedEmailUsers: number | null;
+  unverifiedEmailUsers: number | null;
+  unknownVerificationProfiles?: number | null;
+  googleUsers: number | null;
+  passwordUsers: number | null;
+  otherProviderUsers: number | null;
+  unknownProviderProfiles?: number | null;
+  multiProviderUsers: number | null;
+  disabledAccounts: number | null;
+  enabledAccounts: number | null;
   activeSessions: number | null;
   failedLoginAttempts: number;
-  suspendedAccounts: number;
+  suspendedAccounts: number | null;
+  firestoreUserDocCount: number | null;
+  discrepancy: number | null;
+  incompleteProfilesCount?: number | null;
+  missingCreatedAtCount?: number | null;
+  statsIncomplete?: boolean;
+  authListingAvailable?: boolean;
+  userStatsAvailable: boolean;
+  userStatsError: string | null;
+  userStatsSource: 'firestore_profiles' | 'firebase_auth' | 'unavailable';
+  userStatsLastSyncedAt: string | null;
+  userStatsCached: boolean;
   totalRecruitments: number;
   activeRecruitments: number;
   expiredRecruitments: number;
@@ -432,8 +709,35 @@ export interface AndroidAppRelease {
   approvedBy?: string;
   publishedBy?: string;
   publishedAt?: string;
+  binaryPresent?: boolean;
   createdAt?: Timestamp | Date | string;
   updatedAt?: Timestamp | Date | string;
+}
+
+export interface ReleaseMissingBinaryItem {
+  id: string;
+  versionName: string;
+  versionCode: number;
+  fileName: string;
+  sha256: string;
+  status: AndroidAppRelease['status'];
+}
+
+export interface ReleaseDiagnostics {
+  authStatus: 'verified' | 'unauthenticated';
+  adminAuthorizationStatus: 'super_admin' | 'operational_admin' | 'denied';
+  databaseConnection: 'connected' | 'permission_denied' | 'error';
+  collectionAccess: 'ok' | 'http_403' | 'fallback_published_only' | 'fallback_filtered_status' | 'error';
+  storageStatus: 'gcs_configured' | 'persistent_dir_ready' | 'missing_objects' | 'local_ephemeral_only';
+  storageMode: 'gcs_bucket' | 'persistent_env_dir' | 'local_default';
+  storageDirectoryConfigured: boolean;
+  gcsBucketConfigured: boolean;
+  lastSuccessfulRefresh: string | null;
+  totalRecoveredRecords: number;
+  duplicatePublishedCount: number;
+  missingBinaryObjects: ReleaseMissingBinaryItem[];
+  recoveryStatus: string;
+  note?: string;
 }
 
 export interface WebsiteAnnouncement {
@@ -514,4 +818,6 @@ export type AppView =
   | 'auth'
   | 'admin'
   | 'app_download'
-  | 'privacy';
+  | 'privacy'
+  | 'alerts'
+  | 'compare';
