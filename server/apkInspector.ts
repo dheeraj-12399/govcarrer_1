@@ -12,6 +12,7 @@ export interface ParsedApkManifest {
 
 export interface ParsedApkSigning {
   signingScheme: 'v3' | 'v2' | 'v1' | 'none';
+  certSha1: string;
   certSha256: string;
   subject: string;
   issuer: string;
@@ -272,6 +273,7 @@ function inspectCertificateDer(
   certDer: Buffer,
   scheme: ParsedApkSigning['signingScheme']
 ): ParsedApkSigning {
+  const certSha1 = crypto.createHash('sha1').update(certDer).digest('hex');
   const certSha256 = crypto.createHash('sha256').update(certDer).digest('hex');
   try {
     const x509 = new crypto.X509Certificate(certDer);
@@ -285,6 +287,7 @@ function inspectCertificateDer(
     const certExpired = Number.isFinite(validToMs) && nowMs > validToMs;
     return {
       signingScheme: scheme,
+      certSha1,
       certSha256,
       subject,
       issuer,
@@ -298,6 +301,7 @@ function inspectCertificateDer(
   } catch {
     return {
       signingScheme: scheme,
+      certSha1,
       certSha256,
       subject: '',
       issuer: '',
@@ -394,6 +398,7 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
 
   const noSig: ParsedApkSigning = {
     signingScheme: 'none',
+    certSha1: '',
     certSha256: '',
     subject: '',
     issuer: '',
@@ -506,6 +511,7 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
   }
 
   const expectedPkg = (process.env.EXPECTED_ANDROID_PACKAGE_ID || 'in.govcareer.app').trim();
+  const expectedCertSha1 = (process.env.EXPECTED_ANDROID_CERT_SHA1 || '').trim().toLowerCase().replace(/:/g, '');
   const expectedCert = (process.env.EXPECTED_ANDROID_CERT_SHA256 || '').trim().toLowerCase().replace(/:/g, '');
 
   if (manifest && expectedPkg && manifest.packageName !== expectedPkg) {
@@ -513,7 +519,23 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
       `Embedded package ID "${manifest.packageName}" does not match expected package ID "${expectedPkg}".`
     );
   }
-  if (expectedCert && signing.certSha256 && signing.certSha256.toLowerCase() !== expectedCert) {
+  if (expectedCertSha1 && !/^[a-f0-9]{40}$/.test(expectedCertSha1)) {
+    addError(
+      'INVALID_EXPECTED_CERT_SHA1',
+      'EXPECTED_ANDROID_CERT_SHA1 must be a 40-character hexadecimal X.509 certificate SHA-1 fingerprint (do not enter a SHA-256 value).'
+    );
+  } else if (expectedCertSha1 && signing.certSha1 && signing.certSha1.toLowerCase() !== expectedCertSha1) {
+    addError(
+      'CERT_SHA1_MISMATCH',
+      `Signing certificate SHA-1 mismatch: embedded ${signing.certSha1.slice(0, 12)}… does not match pinned Firebase/release SHA-1 ${expectedCertSha1.slice(0, 12)}….`
+    );
+  }
+  if (expectedCert && !/^[a-f0-9]{64}$/.test(expectedCert)) {
+    addError(
+      'INVALID_EXPECTED_CERT_SHA256',
+      'EXPECTED_ANDROID_CERT_SHA256 must be a 64-character hexadecimal X.509 certificate SHA-256 fingerprint (do not enter a SHA-1 value).'
+    );
+  } else if (expectedCert && signing.certSha256 && signing.certSha256.toLowerCase() !== expectedCert) {
     addError(
       'CERT_MISMATCH',
       `Signing certificate mismatch: embedded ${signing.certSha256.slice(0, 12)}… does not match pinned release certificate ${expectedCert.slice(0, 12)}….`

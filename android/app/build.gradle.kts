@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import java.util.Properties
 
 plugins {
@@ -9,6 +10,8 @@ plugins {
 
 val expectedPackageId = "in.govcareer.app"
 val expectedFirebaseProjectId = "skillful-braid-cqvh5"
+val expectedFirebaseProjectNumber = "54457537717"
+val expectedFirebaseAndroidAppId = "1:54457537717:android:5dde66e6289a7eca979afc"
 val officialProductionApiUrl = "https://govcarrer-1.onrender.com/"
 
 val requestedTaskNames = gradle.startParameter.taskNames.map { it.lowercase() }
@@ -22,43 +25,85 @@ val requireFirebaseConfig = isReleasePackagingTask ||
     ((project.findProperty("GOVCAREER_REQUIRE_FIREBASE") as? String)?.equals("true", ignoreCase = true) == true)
 
 // Validate & apply google-services plugin when google-services.json is placed in android/app/.
+// Parses JSON structurally so multi-client files (e.g. com.govcareer.app + in.govcareer.app)
+// strictly verify the exact in.govcareer.app registration and its mobilesdk_app_id.
 // Never allow service-account private keys, mismatched package names, or wrong Firebase projects.
 val googleServicesFile = file("google-services.json")
 if (googleServicesFile.exists()) {
     val gsContent = googleServicesFile.readText()
-    if (gsContent.contains("\"private_key\"") ||
-        Regex("\"type\"\\s*:\\s*\"service_account\"").containsMatchIn(gsContent)
-    ) {
+    val parsed = try {
+        JsonSlurper().parseText(gsContent) as? Map<*, *>
+    } catch (ex: Exception) {
+        throw GradleException("Invalid JSON in android/app/google-services.json: ${ex.message}")
+    } ?: throw GradleException("android/app/google-services.json must be a JSON object.")
+
+    if (parsed["type"] == "service_account" || parsed.containsKey("private_key")) {
         throw GradleException(
             "SECURITY ERROR: android/app/google-services.json appears to be a Firebase service-account key. " +
                 "Remove it immediately and use only the Android client google-services.json."
         )
     }
-    val hasExpectedProject = Regex("\"project_id\"\\s*:\\s*\"${Regex.escape(expectedFirebaseProjectId)}\"")
-        .containsMatchIn(gsContent)
-    if (!hasExpectedProject) {
+
+    val projectInfo = parsed["project_info"] as? Map<*, *>
+        ?: throw GradleException("android/app/google-services.json is missing project_info.")
+    val actualProjectId = (projectInfo["project_id"] as? String)?.trim().orEmpty()
+    if (actualProjectId != expectedFirebaseProjectId) {
         throw GradleException(
-            "Firebase project mismatch: android/app/google-services.json does not target project_id '$expectedFirebaseProjectId'."
+            "Firebase project_id mismatch: got '$actualProjectId', expected '$expectedFirebaseProjectId'."
         )
     }
-    val hasExpectedPackage = Regex("\"package_name\"\\s*:\\s*\"${Regex.escape(expectedPackageId)}\"")
-        .containsMatchIn(gsContent)
-    if (!hasExpectedPackage) {
+    val actualProjectNumber = (projectInfo["project_number"]?.toString())?.trim().orEmpty()
+    if (actualProjectNumber != expectedFirebaseProjectNumber) {
         throw GradleException(
-            "Firebase package mismatch: android/app/google-services.json does not contain a client for '$expectedPackageId'."
+            "Firebase project_number mismatch: got '$actualProjectNumber', expected '$expectedFirebaseProjectNumber'."
         )
     }
+
+    val clients = parsed["client"] as? List<*>
+        ?: throw GradleException("android/app/google-services.json is missing client array.")
+    val ignoredPackages = mutableListOf<String>()
+    var matchedAppId: String? = null
+    for (entry in clients) {
+        val clientMap = entry as? Map<*, *> ?: continue
+        val clientInfo = clientMap["client_info"] as? Map<*, *> ?: continue
+        val androidInfo = clientInfo["android_client_info"] as? Map<*, *> ?: continue
+        val pkg = (androidInfo["package_name"] as? String)?.trim().orEmpty()
+        val appId = (clientInfo["mobilesdk_app_id"] as? String)?.trim().orEmpty()
+        if (pkg == expectedPackageId) {
+            matchedAppId = appId
+        } else if (pkg.isNotEmpty()) {
+            ignoredPackages.add(pkg)
+        }
+    }
+
+    if (matchedAppId == null) {
+        throw GradleException(
+            "Firebase package mismatch: android/app/google-services.json does not contain a client for '$expectedPackageId' " +
+                "(found other packages: ${ignoredPackages.joinToString(", ").ifEmpty { "none" }})."
+        )
+    }
+    if (matchedAppId != expectedFirebaseAndroidAppId) {
+        throw GradleException(
+            "Firebase Android App ID mismatch for '$expectedPackageId': got '$matchedAppId', " +
+                "expected '$expectedFirebaseAndroidAppId'."
+        )
+    }
+    logger.lifecycle(
+        "Firebase registration verified: project=$actualProjectId ($actualProjectNumber), " +
+            "selected=$expectedPackageId ($matchedAppId)" +
+            (if (ignoredPackages.isNotEmpty()) ", ignored=[${ignoredPackages.joinToString(", ")}]" else "")
+    )
     apply(plugin = "com.google.gms.google-services")
 } else if (requireFirebaseConfig) {
     throw GradleException(
         "Missing Firebase configuration: android/app/google-services.json is required for production release builds " +
-            "(project '$expectedFirebaseProjectId', package '$expectedPackageId'). " +
+            "(project '$expectedFirebaseProjectId', package '$expectedPackageId', appId '$expectedFirebaseAndroidAppId'). " +
             "Provide it via the GOOGLE_SERVICES_JSON_BASE64 GitHub Secret or place it locally (gitignored)."
     )
 } else {
     logger.warn(
         "INFO: Place downloaded google-services.json at android/app/google-services.json (gitignored) " +
-            "for Firebase project '$expectedFirebaseProjectId' and package '$expectedPackageId'."
+            "for Firebase project '$expectedFirebaseProjectId' and package '$expectedPackageId' ($expectedFirebaseAndroidAppId)."
     )
 }
 
@@ -77,8 +122,9 @@ android {
         applicationId = expectedPackageId
         minSdk = 26
         targetSdk = 35
+        // Must remain strictly greater than highest historical versionCode in Firestore (known highest: 2).
         versionCode = 3
-        versionName = "1.1"
+        versionName = "2.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -106,6 +152,8 @@ android {
         buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
         buildConfigField("String", "FIRESTORE_DATABASE_ID", "\"ai-studio-4a2a3f80-957a-49b4-997d-5639cdc7ff06\"")
         buildConfigField("String", "FIREBASE_PROJECT_ID", "\"$expectedFirebaseProjectId\"")
+        buildConfigField("String", "FIREBASE_PROJECT_NUMBER", "\"$expectedFirebaseProjectNumber\"")
+        buildConfigField("String", "FIREBASE_ANDROID_APP_ID", "\"$expectedFirebaseAndroidAppId\"")
     }
 
     val releaseStoreFile = System.getenv("GOVCAREER_KEYSTORE_PATH")

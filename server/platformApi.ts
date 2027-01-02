@@ -1122,6 +1122,13 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
   });
 
   const EXPECTED_PACKAGE_ID = (process.env.EXPECTED_ANDROID_PACKAGE_ID || 'in.govcareer.app').trim();
+  const EXPECTED_FIREBASE_PROJECT_ID = 'skillful-braid-cqvh5';
+  const EXPECTED_FIREBASE_PROJECT_NUMBER = '54457537717';
+  const EXPECTED_FIREBASE_ANDROID_APP_ID = '1:54457537717:android:5dde66e6289a7eca979afc';
+  const EXPECTED_CERT_SHA1 = (process.env.EXPECTED_ANDROID_CERT_SHA1 || '')
+    .trim()
+    .toLowerCase()
+    .replace(/:/g, '');
   const EXPECTED_CERT_SHA256 = (process.env.EXPECTED_ANDROID_CERT_SHA256 || '')
     .trim()
     .toLowerCase()
@@ -1191,6 +1198,13 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       );
     }
 
+    if (process.env.NODE_ENV === 'production' && !storage.getStatus().durableAcrossRestarts) {
+      addBlocking(
+        'EPHEMERAL_STORAGE_BLOCKED',
+        'Durable APK storage is not configured in production. Configure GitHub Releases or S3-compatible storage before validating or uploading production APKs.'
+      );
+    }
+
     const historyRes = await fetchAdminReleasesWithDiagnostics(auth);
     const historyAccess = historyRes.diagnostics.collectionAccess;
     const historyUnavailable =
@@ -1227,12 +1241,39 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     const existingVerifiedCert =
       history.find((r) => r.signingVerified && r.signingCertSha256 && r.signingCertSha256 !== r.sha256)?.signingCertSha256 || '';
 
-    const certToCheck = EXPECTED_CERT_SHA256 || existingVerifiedCert.toLowerCase();
-    if (certToCheck && inspection.signing.certSha256 && inspection.signing.certSha256.toLowerCase() !== certToCheck) {
+    const expectedSha1 = (process.env.EXPECTED_ANDROID_CERT_SHA1 || EXPECTED_CERT_SHA1)
+      .trim()
+      .toLowerCase()
+      .replace(/:/g, '');
+    if (expectedSha1 && !/^[a-f0-9]{40}$/.test(expectedSha1)) {
       addBlocking(
-        'CERT_MISMATCH',
-        `Signing certificate mismatch: embedded ${inspection.signing.certSha256.slice(0, 12)}… does not match existing release key ${certToCheck.slice(0, 12)}….`
+        'INVALID_EXPECTED_CERT_SHA1',
+        'EXPECTED_ANDROID_CERT_SHA1 must be a 40-character hexadecimal X.509 certificate SHA-1 fingerprint.'
       );
+    } else if (expectedSha1 && inspection.signing.certSha1 && inspection.signing.certSha1.toLowerCase() !== expectedSha1) {
+      addBlocking(
+        'CERT_SHA1_MISMATCH',
+        `Signing certificate SHA-1 mismatch: embedded ${inspection.signing.certSha1.slice(0, 12)}… does not match pinned SHA-1 ${expectedSha1.slice(0, 12)}….`
+      );
+    }
+
+    const envSha256 = (process.env.EXPECTED_ANDROID_CERT_SHA256 || EXPECTED_CERT_SHA256)
+      .trim()
+      .toLowerCase()
+      .replace(/:/g, '');
+    if (envSha256 && !/^[a-f0-9]{64}$/.test(envSha256)) {
+      addBlocking(
+        'INVALID_EXPECTED_CERT_SHA256',
+        'EXPECTED_ANDROID_CERT_SHA256 must be a 64-character hexadecimal X.509 certificate SHA-256 fingerprint.'
+      );
+    } else {
+      const certToCheck = envSha256 || existingVerifiedCert.toLowerCase();
+      if (certToCheck && inspection.signing.certSha256 && inspection.signing.certSha256.toLowerCase() !== certToCheck) {
+        addBlocking(
+          'CERT_MISMATCH',
+          `Signing certificate mismatch: embedded ${inspection.signing.certSha256.slice(0, 12)}… does not match existing release key ${certToCheck.slice(0, 12)}….`
+        );
+      }
     }
 
     const duplicateSha = history.find((r) => r.sha256 && r.sha256.toLowerCase() === inspection.fileSha256.toLowerCase());
@@ -1276,7 +1317,11 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     signing: check.inspection.signing,
     existingHighestVersionCode: check.existingHighestVersionCode,
     expectedPackageId: EXPECTED_PACKAGE_ID,
-    certPinConfigured: Boolean(EXPECTED_CERT_SHA256 || check.existingVerifiedCertSha256),
+    expectedFirebaseProjectId: EXPECTED_FIREBASE_PROJECT_ID,
+    expectedFirebaseProjectNumber: EXPECTED_FIREBASE_PROJECT_NUMBER,
+    expectedFirebaseAndroidAppId: EXPECTED_FIREBASE_ANDROID_APP_ID,
+    certPinConfigured: Boolean(EXPECTED_CERT_SHA256 || process.env.EXPECTED_ANDROID_CERT_SHA256 || check.existingVerifiedCertSha256),
+    certSha1PinConfigured: Boolean(EXPECTED_CERT_SHA1 || process.env.EXPECTED_ANDROID_CERT_SHA1),
     historyCheckStatus: check.historyCheckStatus,
     errors: check.blockingErrors,
     errorCodes: check.errorCodes,
@@ -1356,6 +1401,7 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
           manifest: null,
           signing: {
             signingScheme: 'none',
+            certSha1: '',
             certSha256: '',
             subject: '',
             issuer: '',
@@ -1366,7 +1412,8 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
           },
           existingHighestVersionCode: 0,
           expectedPackageId: EXPECTED_PACKAGE_ID,
-          certPinConfigured: Boolean(EXPECTED_CERT_SHA256),
+          certPinConfigured: Boolean(EXPECTED_CERT_SHA256 || process.env.EXPECTED_ANDROID_CERT_SHA256),
+          certSha1PinConfigured: Boolean(EXPECTED_CERT_SHA1 || process.env.EXPECTED_ANDROID_CERT_SHA1),
           historyCheckStatus: 'ok',
         });
         return;
@@ -1957,6 +2004,14 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
           res.status(400).json({ error: 'Cannot approve an unverified or debug-signed APK release.' });
           return;
         }
+        if (
+          release.signingCertSha256 &&
+          release.sha256 &&
+          release.signingCertSha256.toLowerCase() === release.sha256.toLowerCase()
+        ) {
+          res.status(400).json({ error: 'Cannot approve release: signingCertSha256 matches APK file SHA-256 instead of an X.509 certificate fingerprint.' });
+          return;
+        }
         if (EXPECTED_PACKAGE_ID && release.packageName !== EXPECTED_PACKAGE_ID) {
           res.status(400).json({ error: `Cannot approve incompatible package ID "${release.packageName}". Expected "${EXPECTED_PACKAGE_ID}".` });
           return;
@@ -1971,12 +2026,27 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
         patchFields.approvedBy = encVal(auth.email);
         maskPaths.push('approvedBy');
       } else if (action === 'publish') {
+        if (process.env.NODE_ENV === 'production' && !storage.getStatus().durableAcrossRestarts) {
+          res.status(503).json({
+            error: 'Durable APK storage is not configured in production. Refusing to publish from ephemeral local disk.',
+            errorCodes: ['EPHEMERAL_STORAGE_BLOCKED'],
+          });
+          return;
+        }
         if (release.status !== 'approved' && release.status !== 'rolled_back') {
           res.status(400).json({ error: 'Approve the release before publishing.' });
           return;
         }
         if (release.signingVerified !== true) {
           res.status(400).json({ error: 'Cannot publish an unverified or debug-signed APK release.' });
+          return;
+        }
+        if (
+          release.signingCertSha256 &&
+          release.sha256 &&
+          release.signingCertSha256.toLowerCase() === release.sha256.toLowerCase()
+        ) {
+          res.status(400).json({ error: 'Cannot publish release: signingCertSha256 matches APK file SHA-256 instead of an X.509 certificate fingerprint.' });
           return;
         }
         if (EXPECTED_PACKAGE_ID && release.packageName !== EXPECTED_PACKAGE_ID) {

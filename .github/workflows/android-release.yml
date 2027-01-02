@@ -62,11 +62,13 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           EXPECTED_FIREBASE_PROJECT_ID: 'skillful-braid-cqvh5'
+          EXPECTED_FIREBASE_PROJECT_NUMBER: '54457537717'
+          EXPECTED_FIREBASE_ANDROID_APP_ID: '1:54457537717:android:5dde66e6289a7eca979afc'
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/google-services.json
           elif [ ! -f android/app/google-services.json ]; then
-            echo "::error::Missing required secret GOOGLE_SERVICES_JSON_BASE64. Production release builds require the Android client google-services.json for project '$EXPECTED_FIREBASE_PROJECT_ID' and package '$EXPECTED_PACKAGE_ID'."
+            echo "::error::Missing required secret GOOGLE_SERVICES_JSON_BASE64. Production release builds require the Android client google-services.json for project '$EXPECTED_FIREBASE_PROJECT_ID' ($EXPECTED_FIREBASE_PROJECT_NUMBER), package '$EXPECTED_PACKAGE_ID', and appId '$EXPECTED_FIREBASE_ANDROID_APP_ID'."
             exit 1
           fi
 
@@ -75,6 +77,8 @@ jobs:
 
           path = "android/app/google-services.json"
           expected_project = os.environ["EXPECTED_FIREBASE_PROJECT_ID"]
+          expected_number = os.environ["EXPECTED_FIREBASE_PROJECT_NUMBER"]
+          expected_app_id = os.environ["EXPECTED_FIREBASE_ANDROID_APP_ID"]
           expected_pkg = os.environ["EXPECTED_PACKAGE_ID"]
           out_sha1 = os.path.join(os.environ["RUNNER_TEMP"], "gs-oauth-sha1.txt")
 
@@ -85,20 +89,33 @@ jobs:
               print("::error::SECURITY VIOLATION: google-services.json contains a Firebase service-account private key!")
               sys.exit(1)
 
-          project_id = (data.get("project_info") or {}).get("project_id", "")
+          project_info = data.get("project_info") or {}
+          project_id = str(project_info.get("project_id") or "")
+          project_number = str(project_info.get("project_number") or "")
           if project_id != expected_project:
               print(f"::error::Firebase project_id mismatch: got '{project_id}', expected '{expected_project}'.")
               sys.exit(1)
+          if project_number != expected_number:
+              print(f"::error::Firebase project_number mismatch: got '{project_number}', expected '{expected_number}'.")
+              sys.exit(1)
 
           matched_client = None
+          ignored_packages = []
           for c in data.get("client") or []:
-              pkg = ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name", "")
+              client_info = c.get("client_info") or {}
+              pkg = str((client_info.get("android_client_info") or {}).get("package_name") or "")
               if pkg == expected_pkg:
                   matched_client = c
-                  break
+              elif pkg:
+                  ignored_packages.append(pkg)
 
           if not matched_client:
-              print(f"::error::No Android client entry found for package_name '{expected_pkg}' in google-services.json.")
+              print(f"::error::No Android client entry found for package_name '{expected_pkg}' in google-services.json (ignored: {ignored_packages}).")
+              sys.exit(1)
+
+          matched_app_id = str((matched_client.get("client_info") or {}).get("mobilesdk_app_id") or "")
+          if matched_app_id != expected_app_id:
+              print(f"::error::Firebase mobilesdk_app_id mismatch for '{expected_pkg}': got '{matched_app_id}', expected '{expected_app_id}'.")
               sys.exit(1)
 
           sha1_hashes = []
@@ -112,9 +129,13 @@ jobs:
               for h in sorted(set(sha1_hashes)):
                   f.write(h + "\n")
 
-          print(f"Validated google-services.json: project_id={project_id}, package_name={expected_pkg}, oauth_sha1_count={len(set(sha1_hashes))}")
+          print(
+              f"Validated google-services.json: project_id={project_id}, project_number={project_number}, "
+              f"selected_package={expected_pkg}, selected_app_id={matched_app_id}, "
+              f"ignored_packages={ignored_packages}, oauth_sha1_count={len(set(sha1_hashes))}"
+          )
           if not sha1_hashes:
-              print("::warning::No Android OAuth client (client_type=1) SHA-1 certificate_hash found in google-services.json. Add the production signing SHA-1 and SHA-256 in Firebase Console for Google Sign-In.")
+              print("::warning::No Android OAuth client (client_type=1) SHA-1 certificate_hash found for in.govcareer.app in google-services.json. Add the production signing SHA-1 and SHA-256 in Firebase Console for Google Sign-In.")
           PYEOF
 
       - name: Run Android unit tests and lint
@@ -173,6 +194,7 @@ jobs:
 
       - name: Verify APK alignment, signature, package ID, versionCode, SDK levels, and SHA-256
         env:
+          EXPECTED_CERT_SHA1: ${{ secrets.GOVCAREER_EXPECTED_CERT_SHA1 }}
           EXPECTED_CERT_SHA256: ${{ secrets.GOVCAREER_EXPECTED_CERT_SHA256 }}
         run: |
           APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
@@ -208,8 +230,24 @@ jobs:
             echo "::error::Could not extract signing certificate SHA-1 / SHA-256 digests."
             exit 1
           fi
+          if [ -n "$EXPECTED_CERT_SHA1" ]; then
+            NORM_EXPECTED_SHA1="$(printf '%s' "$EXPECTED_CERT_SHA1" | tr -d ':\r\n ' | tr '[:upper:]' '[:lower:]')"
+            if ! printf '%s' "$NORM_EXPECTED_SHA1" | grep -qE '^[a-f0-9]{40}$'; then
+              echo "::error::GOVCAREER_EXPECTED_CERT_SHA1 must be a 40-character hexadecimal SHA-1 fingerprint."
+              exit 1
+            fi
+            if [ "$CERT_SHA1" != "$NORM_EXPECTED_SHA1" ]; then
+              echo "::error::Signing certificate SHA-1 mismatch: got $CERT_SHA1, expected $NORM_EXPECTED_SHA1"
+              exit 1
+            fi
+            echo "Signing certificate SHA-1 matches GOVCAREER_EXPECTED_CERT_SHA1."
+          fi
           if [ -n "$EXPECTED_CERT_SHA256" ]; then
             NORM_EXPECTED="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n ' | tr '[:upper:]' '[:lower:]')"
+            if ! printf '%s' "$NORM_EXPECTED" | grep -qE '^[a-f0-9]{64}$'; then
+              echo "::error::GOVCAREER_EXPECTED_CERT_SHA256 must be a 64-character hexadecimal SHA-256 fingerprint."
+              exit 1
+            fi
             if [ "$CERT_SHA256" != "$NORM_EXPECTED" ]; then
               echo "::error::Signing certificate continuity mismatch: got $CERT_SHA256, expected $NORM_EXPECTED"
               exit 1
@@ -274,6 +312,8 @@ jobs:
           {
             "packageName": "$PKG_NAME",
             "firebaseProjectId": "skillful-braid-cqvh5",
+            "firebaseProjectNumber": "54457537717",
+            "firebaseAndroidAppId": "1:54457537717:android:5dde66e6289a7eca979afc",
             "versionName": "$VER_NAME",
             "versionCode": $VER_CODE,
             "minSdkVersion": $MIN_SDK,
@@ -294,13 +334,14 @@ jobs:
           {
             echo "### Verified Android Release Build"
             echo "- **Package ID:** \`$PKG_NAME\`"
-            echo "- **Firebase Project:** \`skillful-braid-cqvh5\`"
+            echo "- **Firebase Project:** \`skillful-braid-cqvh5\` (\`54457537717\`)"
+            echo "- **Firebase Android App ID:** \`1:54457537717:android:5dde66e6289a7eca979afc\`"
             echo "- **Version:** \`v$VER_NAME ($VER_CODE)\`"
             echo "- **SDKs:** \`minSdk $MIN_SDK / targetSdk $TARGET_SDK\`"
             echo "- **Size:** \`$FILE_SIZE bytes\`"
-            echo "- **APK SHA-256:** \`$SHA256\`"
-            echo "- **Signing Cert SHA-1:** \`$CERT_SHA1\`"
-            echo "- **Signing Cert SHA-256:** \`$CERT_SHA256\`"
+            echo "- **APK File SHA-256:** \`$SHA256\`"
+            echo "- **Signing Cert SHA-1 (Firebase OAuth):** \`$CERT_SHA1\`"
+            echo "- **Signing Cert SHA-256 (continuity):** \`$CERT_SHA256\`"
             echo "- **OAuth SHA-1 Match in google-services.json:** \`$OAUTH_SHA1_MATCH\`"
             echo "- **Backend URL:** \`$API_BASE_URL\`"
             echo "- **Auto-publish:** Disabled (requires manual Super Admin upload/approve/publish)"

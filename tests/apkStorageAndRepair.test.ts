@@ -122,9 +122,15 @@ function buildApkSigBlockV2(certDer: Buffer): Buffer {
   return out;
 }
 
-function buildTestApk(certDer: Buffer, versionName: string, versionCode: number, extraSeed = ''): Buffer {
+function buildTestApk(
+  certDer: Buffer,
+  versionName: string,
+  versionCode: number,
+  extraSeed = '',
+  packageName = 'in.govcareer.app'
+): Buffer {
   const entries = [
-    { name: 'AndroidManifest.xml', data: buildMinimalAxml('in.govcareer.app', versionName, versionCode) },
+    { name: 'AndroidManifest.xml', data: buildMinimalAxml(packageName, versionName, versionCode) },
     { name: 'classes.dex', data: Buffer.concat([Buffer.from('dex\n035\0'), Buffer.alloc(1200, 0x41), Buffer.from(extraSeed)]) },
   ];
   const localParts: Buffer[] = [];
@@ -1253,7 +1259,230 @@ async function run(): Promise<void> {
       assert.equal(stored.downloadCount, rec.downloadCount);
     }
 
-    console.log('ALL apkStorageAndRepair tests passed (TEST 1–13 + 4 historical records + suspension + S3 SigV4 + GitHub Releases hardening)!');
+    // TEST 14: Distinct X.509 cert SHA-1 vs SHA-256 vs fileSha256, pin enforcement, package ID validation, and approve/publish RBAC
+    const expectedCertSha1 = crypto.createHash('sha1').update(certDer).digest('hex');
+    const expectedCertSha256 = crypto.createHash('sha256').update(certDer).digest('hex');
+    const candidateV10 = buildTestApk(certDer, '1.10', 10, 'cert-sha1-sha256-check');
+    const candidateV10FileSha256 = sha256Hex(candidateV10);
+
+    const valOkRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=v10.apk`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+      body: new Uint8Array(candidateV10),
+    });
+    assert.equal(valOkRes.status, 200);
+    const valOk = (await valOkRes.json()) as {
+      valid: boolean;
+      fileSha256: string;
+      signing: { certSha1: string; certSha256: string };
+      errorCodes: string[];
+    };
+    assert.equal(valOk.valid, true, `TEST 14: expected valid v10, got errors: ${valOk.errorCodes.join(',')}`);
+    assert.equal(valOk.signing.certSha1, expectedCertSha1, 'TEST 14: certSha1 must match X.509 DER SHA-1');
+    assert.equal(valOk.signing.certSha256, expectedCertSha256, 'TEST 14: certSha256 must match X.509 DER SHA-256');
+    assert.notEqual(valOk.signing.certSha1, valOk.signing.certSha256, 'TEST 14: certSha1 and certSha256 must be distinct');
+    assert.notEqual(valOk.signing.certSha256, candidateV10FileSha256, 'TEST 14: certSha256 must not equal APK file SHA-256');
+
+    const wrongPkgCandidate = buildTestApk(certDer, '1.11', 11, 'wrong-pkg-validate', 'com.aistudio.govcareer.vknqrz');
+    const valWrongPkgRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=wrong.apk`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+      body: new Uint8Array(wrongPkgCandidate),
+    });
+    const valWrongPkg = (await valWrongPkgRes.json()) as { valid: boolean; errorCodes: string[] };
+    assert.equal(valWrongPkg.valid, false);
+    assert.ok(valWrongPkg.errorCodes.includes('PACKAGE_MISMATCH'), 'TEST 14: wrong package ID must emit PACKAGE_MISMATCH');
+
+    const prevEnvSha1 = process.env.EXPECTED_ANDROID_CERT_SHA1;
+    const prevEnvSha256 = process.env.EXPECTED_ANDROID_CERT_SHA256;
+    try {
+      process.env.EXPECTED_ANDROID_CERT_SHA1 = '00'.repeat(20);
+      const valBadSha1Res = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=badsha1.apk`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      const valBadSha1 = (await valBadSha1Res.json()) as { valid: boolean; errorCodes: string[] };
+      assert.equal(valBadSha1.valid, false);
+      assert.ok(valBadSha1.errorCodes.includes('CERT_SHA1_MISMATCH'), 'TEST 14: mismatched SHA-1 pin must emit CERT_SHA1_MISMATCH');
+
+      process.env.EXPECTED_ANDROID_CERT_SHA1 = expectedCertSha1;
+      process.env.EXPECTED_ANDROID_CERT_SHA256 = 'ff'.repeat(32);
+      const valBadSha256Res = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=badsha256.apk`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      const valBadSha256 = (await valBadSha256Res.json()) as { valid: boolean; errorCodes: string[] };
+      assert.equal(valBadSha256.valid, false);
+      assert.ok(valBadSha256.errorCodes.includes('CERT_MISMATCH'), 'TEST 14: mismatched SHA-256 pin must emit CERT_MISMATCH');
+
+      process.env.EXPECTED_ANDROID_CERT_SHA256 = expectedCertSha256;
+      const valBothMatchRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=bothmatch.apk`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      const valBothMatch = (await valBothMatchRes.json()) as { valid: boolean; errorCodes: string[] };
+      assert.equal(valBothMatch.valid, true, `TEST 14: matching SHA-1 & SHA-256 pins must pass, got ${valBothMatch.errorCodes.join(',')}`);
+    } finally {
+      if (prevEnvSha1 === undefined) delete process.env.EXPECTED_ANDROID_CERT_SHA1;
+      else process.env.EXPECTED_ANDROID_CERT_SHA1 = prevEnvSha1;
+      if (prevEnvSha256 === undefined) delete process.env.EXPECTED_ANDROID_CERT_SHA256;
+      else process.env.EXPECTED_ANDROID_CERT_SHA256 = prevEnvSha256;
+    }
+
+    // Non-Super Admin must be denied approve and publish (403)
+    const opApproveRes = await origFetch(`${srv.baseUrl}/api/admin/releases/rel-v2-1798651590175/approve`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer opadmin' },
+    });
+    assert.equal(opApproveRes.status, 403, 'TEST 14: opadmin must be forbidden from approving releases');
+    const opPublishRes = await origFetch(`${srv.baseUrl}/api/admin/releases/rel-v2-1798651590175/publish`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer opadmin' },
+    });
+    assert.equal(opPublishRes.status, 403, 'TEST 14: opadmin must be forbidden from publishing releases');
+
+    // TEST 15: com.govcareer.app rejection, swapped cert pins, fileSha256 never treated as cert, form metadata ignored, production ephemeral guard
+    const legacyPkgCandidate = buildTestApk(certDer, '2.5.0', 12, 'legacy-com-govcareer', 'com.govcareer.app');
+    const valLegacyPkgRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=legacy.apk`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+      body: new Uint8Array(legacyPkgCandidate),
+    });
+    const valLegacyPkg = (await valLegacyPkgRes.json()) as {
+      valid: boolean;
+      errorCodes: string[];
+      expectedFirebaseAndroidAppId: string;
+    };
+    assert.equal(valLegacyPkg.valid, false);
+    assert.ok(valLegacyPkg.errorCodes.includes('PACKAGE_MISMATCH'), 'TEST 15: com.govcareer.app must be rejected with PACKAGE_MISMATCH');
+    assert.equal(valLegacyPkg.expectedFirebaseAndroidAppId, '1:54457537717:android:5dde66e6289a7eca979afc');
+
+    // Swapped/malformed expected cert pins and fileSha256 masquerading as certSha256
+    try {
+      process.env.EXPECTED_ANDROID_CERT_SHA1 = expectedCertSha256; // 64-hex in SHA-1 slot
+      const badSha1FmtRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=swapped1.apk`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      const badSha1Fmt = (await badSha1FmtRes.json()) as { valid: boolean; errorCodes: string[] };
+      assert.equal(badSha1Fmt.valid, false);
+      assert.ok(badSha1Fmt.errorCodes.includes('INVALID_EXPECTED_CERT_SHA1'), 'TEST 15: 64-hex in SHA-1 env must emit INVALID_EXPECTED_CERT_SHA1');
+
+      delete process.env.EXPECTED_ANDROID_CERT_SHA1;
+      process.env.EXPECTED_ANDROID_CERT_SHA256 = expectedCertSha1; // 40-hex in SHA-256 slot
+      const badSha256FmtRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=swapped256.apk`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      const badSha256Fmt = (await badSha256FmtRes.json()) as { valid: boolean; errorCodes: string[] };
+      assert.equal(badSha256Fmt.valid, false);
+      assert.ok(badSha256Fmt.errorCodes.includes('INVALID_EXPECTED_CERT_SHA256'), 'TEST 15: 40-hex in SHA-256 env must emit INVALID_EXPECTED_CERT_SHA256');
+
+      process.env.EXPECTED_ANDROID_CERT_SHA256 = candidateV10FileSha256; // file SHA-256 must NOT match cert SHA-256
+      const fileHashAsCertRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=fileascert.apk`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      const fileHashAsCert = (await fileHashAsCertRes.json()) as { valid: boolean; errorCodes: string[] };
+      assert.equal(fileHashAsCert.valid, false);
+      assert.ok(fileHashAsCert.errorCodes.includes('CERT_MISMATCH'), 'TEST 15: APK file SHA-256 must never match X.509 cert SHA-256');
+    } finally {
+      delete process.env.EXPECTED_ANDROID_CERT_SHA1;
+      delete process.env.EXPECTED_ANDROID_CERT_SHA256;
+    }
+
+    // Form-supplied packageName / versionName / versionCode / signingCertSha256 must be ignored in favor of embedded APK manifest & cert
+    const spoofUploadApk = buildTestApk(certDer, '2.5.0', 12, 'authoritative-manifest-check');
+    const spoofUploadRes = await origFetch(
+      `${srv.baseUrl}/api/admin/releases/upload?fileName=spoof.apk&packageName=com.govcareer.app&versionName=9.9.9&versionCode=999&minSupportedVersionCode=1&signingCertSha256=${'aa'.repeat(32)}`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(spoofUploadApk),
+      }
+    );
+    assert.equal(spoofUploadRes.status, 201, 'TEST 15: valid in.govcareer.app APK should upload ignoring spoofed query params');
+    const spoofUpload = (await spoofUploadRes.json()) as {
+      release: { id: string; packageName: string; versionName: string; versionCode: number; signingCertSha256: string; status: string };
+    };
+    assert.equal(spoofUpload.release.packageName, 'in.govcareer.app');
+    assert.equal(spoofUpload.release.versionName, '2.5.0');
+    assert.equal(spoofUpload.release.versionCode, 12);
+    assert.equal(spoofUpload.release.signingCertSha256, expectedCertSha256);
+    assert.equal(spoofUpload.release.status, 'pending_approval', 'TEST 15: upload must never auto-approve or auto-publish');
+
+    // approve/publish must block a release whose signingCertSha256 equals its binary file sha256
+    const badCertId = 'rel-cert-eq-filesha';
+    fsReleases.set(badCertId, {
+      id: badCertId,
+      packageName: 'in.govcareer.app',
+      versionName: '2.5.1',
+      versionCode: 13,
+      minSupportedVersionCode: 1,
+      isMandatory: false,
+      supportedAndroid: 'Android 8.0+ (API 26+)',
+      releaseNotes: 'Bad cert test',
+      sha256: candidateV10FileSha256,
+      fileSizeBytes: candidateV10.byteLength,
+      fileName: 'GovCareer-13-badcert.apk',
+      signingVerified: true,
+      signingCertSha256: candidateV10FileSha256,
+      status: 'pending_approval',
+      downloadCount: 0,
+      uploadedBy: 'dheerajchukka886@gmail.com',
+      createdAt: '2026-12-28T00:00:00.000Z',
+      updatedAt: '2026-12-28T00:00:00.000Z',
+    });
+    const badCertApproveRes = await origFetch(`${srv.baseUrl}/api/admin/releases/${badCertId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super' },
+    });
+    assert.equal(badCertApproveRes.status, 400, 'TEST 15: approve must reject signingCertSha256 === file sha256');
+    fsReleases.delete(badCertId);
+
+    // Production ephemeral storage guard must block validate, upload, and publish
+    const ephDir = path.join(tmpDir, 'ephemeral-prod-guard');
+    const ephAdapter = createLocalDirStorageAdapter(ephDir, false, false);
+    const prevNodeEnv15 = process.env.NODE_ENV;
+    await srv.close();
+    process.env.NODE_ENV = 'production';
+    srv = await startServer(ephAdapter, projectId, databaseId);
+    try {
+      const ephValRes = await origFetch(`${srv.baseUrl}/api/admin/releases/validate?fileName=eph.apk`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      const ephVal = (await ephValRes.json()) as { valid: boolean; errorCodes: string[] };
+      assert.equal(ephVal.valid, false);
+      assert.ok(ephVal.errorCodes.includes('EPHEMERAL_STORAGE_BLOCKED'), 'TEST 15: production validate must block ephemeral storage');
+
+      const ephUpRes = await origFetch(`${srv.baseUrl}/api/admin/releases/upload?fileName=eph.apk&versionName=2.5.0&versionCode=14&minSupportedVersionCode=1`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super', 'Content-Type': 'application/vnd.android.package-archive' },
+        body: new Uint8Array(candidateV10),
+      });
+      assert.equal(ephUpRes.status, 409);
+      assert.ok(((await ephUpRes.json()) as { errorCodes?: string[] }).errorCodes?.includes('EPHEMERAL_STORAGE_BLOCKED'));
+
+      const ephPubRes = await origFetch(`${srv.baseUrl}/api/admin/releases/${spoofUpload.release.id}/publish`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer super' },
+      });
+      assert.equal(ephPubRes.status, 503);
+      assert.ok(((await ephPubRes.json()) as { errorCodes?: string[] }).errorCodes?.includes('EPHEMERAL_STORAGE_BLOCKED'));
+    } finally {
+      if (prevNodeEnv15 === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv15;
+    }
+
+    console.log('ALL apkStorageAndRepair tests passed (TEST 1–15 + 4 historical records + suspension + S3 SigV4 + GitHub Releases hardening)!');
   } finally {
     await srv.close();
     globalThis.fetch = origFetch;

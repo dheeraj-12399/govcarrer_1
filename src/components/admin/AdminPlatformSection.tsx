@@ -61,6 +61,7 @@ interface ApkValidationReport {
   } | null;
   signing: {
     signingScheme: 'v3' | 'v2' | 'v1' | 'none';
+    certSha1?: string;
     certSha256: string;
     subject: string;
     issuer: string;
@@ -433,6 +434,7 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
             manifest: data.manifest || null,
             signing: data.signing || {
               signingScheme: 'none',
+              certSha1: '',
               certSha256: '',
               subject: '',
               issuer: '',
@@ -1016,7 +1018,8 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
               </button>
             </div>
             <p className="text-xs text-[#77718B] leading-relaxed">
-              Server inspects the embedded AndroidManifest.xml and APK signing certificate (v2/v3), rejects incompatible package IDs, mismatched signing keys, duplicates, and non-monotonic version codes, computes SHA-256, and requires explicit Approve → Publish steps. Only authorised Super Administrators can validate, upload, configure policy, or publish builds.
+              Target production identity: <span className="font-mono-num font-semibold text-[#211B35]">in.govcareer.app</span> · Firebase{' '}
+              <span className="font-mono-num text-[#211B35]">skillful-braid-cqvh5</span> (<span className="font-mono-num text-[#211B35]">1:54457537717:android:5dde66e6289a7eca979afc</span>). Server inspects the embedded AndroidManifest.xml and X.509 signing certificate (v2/v3), rejects incompatible package IDs, mismatched signing keys, duplicates, and non-monotonic version codes, computes independent hashes, and requires explicit Approve → Publish steps.
             </p>
 
             {!isSuperAdmin ? (
@@ -1030,7 +1033,7 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     required
                     value={versionName}
                     onChange={(e) => setVersionName(e.target.value)}
-                    placeholder="Version Name (e.g. 1.0.0)"
+                    placeholder="Version Name (e.g. 2.5.0)"
                     className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs"
                   />
                   <input
@@ -1039,7 +1042,7 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     min={1}
                     value={versionCode}
                     onChange={(e) => setVersionCode(e.target.value)}
-                    placeholder="Version Code (e.g. 1)"
+                    placeholder="Version Code (e.g. 3)"
                     className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs"
                   />
                   <input
@@ -1069,7 +1072,7 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                   <input
                     value={signingCertSha256}
                     onChange={(e) => setSigningCertSha256(e.target.value)}
-                    placeholder="Optional Signing Certificate SHA-256 fingerprint"
+                    placeholder="Display note (server always extracts cert & package from APK)"
                     className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs font-mono-num"
                   />
                 </div>
@@ -1256,19 +1259,42 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                         {validationReport.signing.certSha256 && (
                           <p
                             className="text-[10px] font-mono-num text-[#77718B] truncate"
-                            title={validationReport.signing.certSha256}
+                            title={`X.509 Cert SHA-256 (release continuity, distinct from File SHA-256): ${validationReport.signing.certSha256}`}
                           >
-                            {validationReport.signing.certSha256.slice(0, 18)}…
+                            SHA-256: {validationReport.signing.certSha256.slice(0, 14)}…
+                          </p>
+                        )}
+                        {validationReport.signing.certSha1 && (
+                          <p
+                            className="text-[10px] font-mono-num text-[#77718B] truncate"
+                            title={`X.509 Cert SHA-1 (Firebase Console Android OAuth registration): ${validationReport.signing.certSha1}`}
+                          >
+                            SHA-1: {validationReport.signing.certSha1.slice(0, 14)}…
                           </p>
                         )}
                       </div>
                     </div>
 
-                    {validationReport.fileSha256 && (
-                      <p className="text-[11px] font-mono-num text-[#77718B] break-all">
-                        File SHA-256: <span className="text-[#211B35]">{validationReport.fileSha256}</span>
-                      </p>
-                    )}
+                    <div className="rounded-xl bg-white/80 border border-[#7050D8]/10 p-2.5 space-y-1 text-[11px] font-mono-num text-[#77718B] break-all">
+                      {validationReport.fileSha256 && (
+                        <p>
+                          <span className="font-semibold text-[#211B35]">APK File SHA-256 (binary integrity):</span>{' '}
+                          <span className="text-[#211B35]">{validationReport.fileSha256}</span>
+                        </p>
+                      )}
+                      {validationReport.signing.certSha1 && (
+                        <p>
+                          <span className="font-semibold text-[#211B35]">Signing Cert SHA-1 (Firebase Android OAuth):</span>{' '}
+                          <span className="text-[#211B35]">{validationReport.signing.certSha1}</span>
+                        </p>
+                      )}
+                      {validationReport.signing.certSha256 && (
+                        <p>
+                          <span className="font-semibold text-[#211B35]">Signing Cert SHA-256 (signing continuity):</span>{' '}
+                          <span className="text-[#211B35]">{validationReport.signing.certSha256}</span>
+                        </p>
+                      )}
+                    </div>
 
                     {validationReport.errors.length > 0 && (
                       <ul className="list-disc list-inside space-y-1 text-[#B91C1C] font-medium">

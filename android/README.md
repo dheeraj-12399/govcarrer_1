@@ -8,11 +8,11 @@ This is the native Android Studio project for **GovCareer** (`applicationId: in.
 - Android SDK 35
 
 ## 1. Connect Firebase (Required for Auth, Sync & FCM)
-1. Open Firebase Console for project **`skillful-braid-cqvh5`**.
-2. Register the Android app with package name **`in.govcareer.app`** (debug builds keep `in.govcareer.app` with no `.debug` suffix so both debug and release match your registration).
-3. Add your debug and release **SHA-1** and **SHA-256** signing fingerprints in Firebase Project Settings.
+1. Open Firebase Console for project **`skillful-braid-cqvh5`** (project number **`54457537717`**).
+2. Select the Android app registration for package name **`in.govcareer.app`** (Firebase Android App ID: **`1:54457537717:android:5dde66e6289a7eca979afc`**). Do not confuse it with any legacy `com.govcareer.app` client entry — Gradle and CI validate and select `in.govcareer.app` strictly.
+3. Add your production release **SHA-1** (used for Firebase Android OAuth / Google Sign-In) and **SHA-256** signing fingerprints in Firebase Project Settings. Never substitute the APK file SHA-256 or a debug certificate fingerprint.
 4. Place the downloaded configuration file exactly at:
-   `android/app/google-services.json` *(gitignored — never commit to a public repo; rename from `google-services (3).json` if needed)*.
+   `android/app/google-services.json` *(gitignored — never commit to a public repo)*.
 5. `web_client_id` in `android/app/src/main/res/values/strings.xml` is already set to the existing project's Web OAuth Client ID for Google Sign-In via Credential Manager.
 
 ## 1b. Render Backend Env Vars for Live Push (FCM HTTP v1)
@@ -42,7 +42,9 @@ For automated CI builds via `.github/workflows/android-release.yml`, store these
 - `GOVCAREER_KEYSTORE_PASSWORD`
 - `GOVCAREER_KEY_ALIAS`
 - `GOVCAREER_KEY_PASSWORD`
-- `GOOGLE_SERVICES_JSON_BASE64` *(optional if `android/app/google-services.json` is not committed)*
+- `GOOGLE_SERVICES_JSON_BASE64` — base64-encoded `android/app/google-services.json` (mandatory for release builds)
+- `GOVCAREER_EXPECTED_CERT_SHA1` *(optional)* — 40-hex production signing certificate SHA-1 pin
+- `GOVCAREER_EXPECTED_CERT_SHA256` *(optional)* — 64-hex production signing certificate SHA-256 continuity pin
 
 ## 4. Build the Signed Release APK
 ```bash
