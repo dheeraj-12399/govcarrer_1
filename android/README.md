@@ -23,20 +23,26 @@ Set these on Render (never commit private keys or service-account JSON):
 - `FCM_ENABLED=true`
 
 ## 2. Configure Backend URL (Optional)
-By default `API_BASE_URL` points to `https://govcareer.onrender.com/`.
-To target a custom deployment (for example `https://govcarrer-1.onrender.com/`), pass a Gradle property:
+By default `API_BASE_URL` points to the official GovCareer backend **`https://govcarrer-1.onrender.com/`**.
+To target a custom deployment or staging server, pass a Gradle property:
 ```bash
-./gradlew assembleRelease -PGOVCAREER_API_BASE_URL="https://govcarrer-1.onrender.com/"
+./gradlew assembleRelease -PGOVCAREER_API_BASE_URL="https://staging.example.com/"
 ```
 
 ## 3. Configure Release Signing (Never Commit Keystores)
-Create `android/keystore.properties` *(gitignored)*:
+For local builds, create `android/keystore.properties` *(gitignored)*:
 ```properties
 storeFile=/absolute/path/to/your-release.jks
 storePassword=YOUR_STORE_PASSWORD
 keyAlias=YOUR_KEY_ALIAS
 keyPassword=YOUR_KEY_PASSWORD
 ```
+For automated CI builds via `.github/workflows/android-release.yml`, store these as **GitHub Actions Repository Secrets**:
+- `GOVCAREER_KEYSTORE_BASE64` — base64-encoded PKCS12/JKS production keystore
+- `GOVCAREER_KEYSTORE_PASSWORD`
+- `GOVCAREER_KEY_ALIAS`
+- `GOVCAREER_KEY_PASSWORD`
+- `GOOGLE_SERVICES_JSON_BASE64` *(optional if `android/app/google-services.json` is not committed)*
 
 ## 4. Build the Signed Release APK
 ```bash
@@ -46,9 +52,15 @@ cd android
 The signed APK will be generated at:
 `android/app/build/outputs/apk/release/app-release.apk`
 
-## 5. Publish via GovCareer Admin Console
+## 5. Durable APK Storage on Render (Required to Prevent Missing Binaries)
+Render free web service local disks are ephemeral across restarts/redeploys. Configure one of these durable storage options via Render Environment Variables (never commit tokens):
+- **Free option (no billing required for public repos):** `APK_GITHUB_REPO` (`owner/repo`), `APK_GITHUB_TOKEN` (fine-grained token with `contents:write`), optional `APK_GITHUB_RELEASE_TAG` (`apk-binaries`).
+- **S3-compatible option (e.g., Cloudflare R2, Backblaze B2, Supabase Storage S3):** `APK_S3_BUCKET`, `APK_S3_ENDPOINT`, `APK_S3_REGION`, `APK_S3_ACCESS_KEY_ID`, `APK_S3_SECRET_ACCESS_KEY`.
+
+## 6. Publish via GovCareer Admin Console
 1. Sign in to the GovCareer website with an authorised Super Admin account.
 2. Open **Admin Console → Android APK Releases**.
-3. Upload the signed `.apk`, enter `versionName`, `versionCode`, `minSupportedVersionCode`, optional signing cert SHA-256, and release notes.
+3. Upload the signed `.apk` (the server inspects manifest, signing cert, version monotonicity, and full SHA-256 read-back).
 4. Click **Approve** → **Publish**.
 5. The website `/app` download page and in-app Android update gate immediately serve the verified build with its server-computed SHA-256 checksum.
+

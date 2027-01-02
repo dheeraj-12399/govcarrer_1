@@ -18,6 +18,10 @@ export interface ParsedApkSigning {
   validFrom: string | null;
   validTo: string | null;
   isDebugSigned: boolean;
+  certExpired?: boolean;
+  certNotYetValid?: boolean;
+  signatureBlockMalformed?: boolean;
+  cryptographicDigestVerified?: boolean;
 }
 
 export interface ApkInspectionResult {
@@ -28,6 +32,7 @@ export interface ApkInspectionResult {
   signing: ParsedApkSigning;
   errors: string[];
   warnings: string[];
+  errorCodes: string[];
 }
 
 interface ZipEntry {
@@ -110,6 +115,13 @@ function readZipCentralDirectory(buf: Buffer): {
   return { entries, cdOffset, cdSize };
 }
 
+function hasUnsafeZipEntryName(name: string): boolean {
+  if (!name || name.includes('\0')) return true;
+  if (name.startsWith('/') || name.startsWith('\\') || /^[a-zA-Z]:/.test(name)) return true;
+  const normalized = name.replace(/\\/g, '/');
+  return normalized.split('/').some((seg) => seg === '..');
+}
+
 function extractZipEntry(buf: Buffer, entry: ZipEntry, maxOutputBytes: number): Buffer | null {
   if (entry.uncompSize > maxOutputBytes) return null;
   const lh = entry.localHeaderOffset;
@@ -164,7 +176,6 @@ function parseAxmlManifest(data: Buffer): ParsedApkManifest | null {
           continue;
         }
         if (isUtf8) {
-          // Skip UTF-16 length (1 or 2 bytes)
           if (p >= data.length) {
             strings.push('');
             continue;
@@ -267,6 +278,11 @@ function inspectCertificateDer(
     const subject = x509.subject.replace(/\n/g, ', ');
     const issuer = x509.issuer.replace(/\n/g, ', ');
     const isDebugSigned = /android debug/i.test(subject) || /android debug/i.test(issuer);
+    const nowMs = Date.now();
+    const validFromMs = x509.validFrom ? Date.parse(x509.validFrom) : Number.NaN;
+    const validToMs = x509.validTo ? Date.parse(x509.validTo) : Number.NaN;
+    const certNotYetValid = Number.isFinite(validFromMs) && nowMs < validFromMs;
+    const certExpired = Number.isFinite(validToMs) && nowMs > validToMs;
     return {
       signingScheme: scheme,
       certSha256,
@@ -275,6 +291,9 @@ function inspectCertificateDer(
       validFrom: x509.validFrom || null,
       validTo: x509.validTo || null,
       isDebugSigned,
+      certExpired,
+      certNotYetValid,
+      cryptographicDigestVerified: false,
     };
   } catch {
     return {
@@ -285,21 +304,28 @@ function inspectCertificateDer(
       validFrom: null,
       validTo: null,
       isDebugSigned: false,
+      signatureBlockMalformed: true,
+      cryptographicDigestVerified: false,
     };
   }
 }
 
-function extractSigningBlockCert(buf: Buffer, cdOffset: number): ParsedApkSigning | null {
-  if (cdOffset < 32 || cdOffset > buf.length) return null;
+function extractSigningBlockCert(
+  buf: Buffer,
+  cdOffset: number
+): { signing: ParsedApkSigning | null; malformed: boolean } {
+  if (cdOffset < 32 || cdOffset > buf.length) return { signing: null, malformed: false };
   const magic = buf.subarray(cdOffset - 16, cdOffset).toString('ascii');
-  if (magic !== 'APK Sig Block 42') return null;
+  if (magic !== 'APK Sig Block 42') return { signing: null, malformed: false };
 
   const sizeEnd = Number(buf.readBigUInt64LE(cdOffset - 24));
   const blockStart = cdOffset - sizeEnd - 8;
-  if (blockStart < 0 || blockStart + 24 >= cdOffset) return null;
+  if (!Number.isSafeInteger(sizeEnd) || blockStart < 0 || blockStart + 24 >= cdOffset) {
+    return { signing: null, malformed: true };
+  }
 
   const sizeStart = Number(buf.readBigUInt64LE(blockStart));
-  if (sizeStart !== sizeEnd) return null;
+  if (sizeStart !== sizeEnd) return { signing: null, malformed: true };
 
   let pos = blockStart + 8;
   const end = cdOffset - 24;
@@ -309,7 +335,9 @@ function extractSigningBlockCert(buf: Buffer, cdOffset: number): ParsedApkSignin
   while (pos + 12 <= end) {
     const pairLen = Number(buf.readBigUInt64LE(pos));
     pos += 8;
-    if (pairLen < 4 || pos + pairLen > end) break;
+    if (!Number.isSafeInteger(pairLen) || pairLen < 4 || pos + pairLen > end) {
+      return { signing: null, malformed: true };
+    }
     const blockId = buf.readUInt32LE(pos);
     const val = buf.subarray(pos + 4, pos + pairLen);
     if (blockId === APK_SIG_V3_ID) foundV3 = val;
@@ -318,34 +346,38 @@ function extractSigningBlockCert(buf: Buffer, cdOffset: number): ParsedApkSignin
   }
 
   const pick = foundV3 ? { val: foundV3, scheme: 'v3' as const } : foundV2 ? { val: foundV2, scheme: 'v2' as const } : null;
-  if (!pick) return null;
+  if (!pick) return { signing: null, malformed: false };
 
   try {
     const v = pick.val;
-    if (v.length < 16) return null;
+    if (v.length < 16) return { signing: null, malformed: true };
     // signers sequence -> first signer -> signed_data -> digests -> certificates -> first cert DER
     const signersLen = v.readUInt32LE(0);
-    if (4 + signersLen > v.length) return null;
+    if (4 + signersLen > v.length) return { signing: null, malformed: true };
     const signerLen = v.readUInt32LE(4);
-    if (8 + signerLen > v.length) return null;
+    if (8 + signerLen > v.length) return { signing: null, malformed: true };
     const signedDataLen = v.readUInt32LE(8);
     const sdStart = 12;
-    if (sdStart + signedDataLen > v.length) return null;
+    if (sdStart + signedDataLen > v.length) return { signing: null, malformed: true };
     const sd = v.subarray(sdStart, sdStart + signedDataLen);
-    if (sd.length < 12) return null;
+    if (sd.length < 12) return { signing: null, malformed: true };
     const digestsLen = sd.readUInt32LE(0);
     const certsPos = 4 + digestsLen;
-    if (certsPos + 8 > sd.length) return null;
+    if (certsPos + 8 > sd.length) return { signing: null, malformed: true };
     const certsLen = sd.readUInt32LE(certsPos);
-    if (certsPos + 4 + certsLen > sd.length) return null;
+    if (certsPos + 4 + certsLen > sd.length) return { signing: null, malformed: true };
     const firstCertLen = sd.readUInt32LE(certsPos + 4);
     const certStart = certsPos + 8;
     if (firstCertLen === 0 || firstCertLen > MAX_CERT_BYTES || certStart + firstCertLen > sd.length) {
-      return null;
+      return { signing: null, malformed: true };
     }
-    return inspectCertificateDer(Buffer.from(sd.subarray(certStart, certStart + firstCertLen)), pick.scheme);
+    const inspected = inspectCertificateDer(
+      Buffer.from(sd.subarray(certStart, certStart + firstCertLen)),
+      pick.scheme
+    );
+    return { signing: inspected, malformed: Boolean(inspected.signatureBlockMalformed) };
   } catch {
-    return null;
+    return { signing: null, malformed: true };
   }
 }
 
@@ -353,6 +385,12 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
   const fileSha256 = crypto.createHash('sha256').update(buf).digest('hex');
   const errors: string[] = [];
   const warnings: string[] = [];
+  const errorCodes: string[] = [];
+
+  const addError = (code: string, message: string) => {
+    errors.push(message);
+    if (!errorCodes.includes(code)) errorCodes.push(code);
+  };
 
   const noSig: ParsedApkSigning = {
     signingScheme: 'none',
@@ -362,6 +400,7 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
     validFrom: null,
     validTo: null,
     isDebugSigned: false,
+    cryptographicDigestVerified: false,
   };
 
   const cd = readZipCentralDirectory(buf);
@@ -374,48 +413,96 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
       signing: noSig,
       errors: [cd.error],
       warnings,
+      errorCodes: ['INVALID_ARCHIVE'],
     };
   }
 
-  const manifestEntry = cd.entries.find((e) => e.name === 'AndroidManifest.xml');
+  const unsafeEntries = cd.entries.filter((e) => hasUnsafeZipEntryName(e.name));
+  if (unsafeEntries.length > 0) {
+    addError(
+      'UNSAFE_ARCHIVE_ENTRY',
+      `Archive contains unsafe path entry (${unsafeEntries[0].name.slice(0, 80)}).`
+    );
+  }
+
+  const manifestEntries = cd.entries.filter((e) => e.name === 'AndroidManifest.xml');
+  if (manifestEntries.length > 1) {
+    addError(
+      'DUPLICATE_MANIFEST',
+      'Archive contains multiple AndroidManifest.xml entries and cannot be trusted.'
+    );
+  }
+  const manifestEntry = manifestEntries[0];
   const hasDexOrRes = cd.entries.some(
     (e) => e.name === 'classes.dex' || e.name === 'resources.arsc' || /^classes\d+\.dex$/.test(e.name)
   );
 
   if (!manifestEntry) {
-    errors.push('Archive is missing AndroidManifest.xml and is not a valid Android APK.');
+    addError('MISSING_MANIFEST', 'Archive is missing AndroidManifest.xml and is not a valid Android APK.');
   }
   if (!hasDexOrRes) {
-    errors.push('Archive is missing compiled app bytecode (classes.dex) or resources (resources.arsc).');
+    addError(
+      'MISSING_CODE_OR_RESOURCES',
+      'Archive is missing compiled app bytecode (classes.dex) or resources (resources.arsc).'
+    );
   }
 
   let manifest: ParsedApkManifest | null = null;
-  if (manifestEntry) {
+  if (manifestEntry && manifestEntries.length === 1) {
     const manifestBuf = extractZipEntry(buf, manifestEntry, MAX_MANIFEST_BYTES);
     if (!manifestBuf) {
-      errors.push('Unable to decompress AndroidManifest.xml from APK archive.');
+      addError('CORRUPT_MANIFEST', 'Unable to decompress AndroidManifest.xml from APK archive.');
     } else {
       manifest = parseAxmlManifest(manifestBuf);
       if (!manifest) {
-        errors.push('Could not parse package ID, versionName, or versionCode from AndroidManifest.xml.');
+        addError(
+          'INVALID_MANIFEST',
+          'Could not parse package ID, versionName, or versionCode from AndroidManifest.xml.'
+        );
       }
     }
   }
 
-  let signing = extractSigningBlockCert(buf, cd.cdOffset);
-  if (!signing) {
+  const sigResult = extractSigningBlockCert(buf, cd.cdOffset);
+  let signing = sigResult.signing;
+  if (sigResult.malformed) {
+    addError(
+      'MALFORMED_SIGNATURE_BLOCK',
+      'APK Signature Scheme v2/v3 signing block is present but corrupted or malformed.'
+    );
+    signing = signing || { ...noSig, signatureBlockMalformed: true };
+  } else if (!signing) {
     const v1Entry = cd.entries.find((e) => /^META-INF\/[^/]+\.(RSA|DSA|EC)$/i.test(e.name));
     if (v1Entry) {
-      warnings.push('APK uses legacy JAR v1 signature block only; verify with apksigner before publishing broadly.');
+      warnings.push(
+        'APK uses legacy JAR v1 signature only; pure-Node inspection cannot extract or verify its signing certificate. Verify with apksigner before release.'
+      );
       signing = { ...noSig, signingScheme: 'v1' };
     } else {
       signing = noSig;
-      errors.push('APK is unsigned (no APK Signature Scheme v2/v3 or v1 signature found).');
+      addError('UNSIGNED_APK', 'APK is unsigned (no APK Signature Scheme v2/v3 or v1 signature found).');
     }
+  }
+
+  if (signing.certExpired) {
+    addError(
+      'CERT_EXPIRED',
+      `APK signing certificate expired on ${signing.validTo || 'an earlier date'}.`
+    );
+  }
+  if (signing.certNotYetValid) {
+    addError(
+      'CERT_NOT_YET_VALID',
+      `APK signing certificate is not valid until ${signing.validFrom || 'a future date'}.`
+    );
   }
 
   if (signing.isDebugSigned) {
     warnings.push('APK is signed with an Android Debug certificate rather than a production release keystore.');
+  } else if (signing.certSha256 && !signing.signatureBlockMalformed) {
+    warnings.push(
+      'Server verified archive structure and extracted X.509 certificate metadata. Full cryptographic digest verification requires apksigner in your release CI/Android Studio workflow.'
+    );
   }
 
   const expectedPkg = (process.env.EXPECTED_ANDROID_PACKAGE_ID || 'in.govcareer.app').trim();
@@ -427,7 +514,8 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
     );
   }
   if (expectedCert && signing.certSha256 && signing.certSha256.toLowerCase() !== expectedCert) {
-    errors.push(
+    addError(
+      'CERT_MISMATCH',
       `Signing certificate mismatch: embedded ${signing.certSha256.slice(0, 12)}… does not match pinned release certificate ${expectedCert.slice(0, 12)}….`
     );
   }
@@ -440,5 +528,6 @@ export function inspectApkBuffer(buf: Buffer): ApkInspectionResult {
     signing,
     errors,
     warnings,
+    errorCodes,
   };
 }

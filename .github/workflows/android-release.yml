@@ -1,0 +1,334 @@
+name: Android Release Build & Verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_package_id:
+        description: 'Expected Android applicationId'
+        required: false
+        default: 'in.govcareer.app'
+      min_version_code:
+        description: 'Minimum required monotonic versionCode'
+        required: false
+        default: '3'
+  push:
+    tags:
+      - 'android-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-verify-release:
+    name: Build, Sign & Verify GovCareer APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      EXPECTED_PACKAGE_ID: ${{ github.event.inputs.expected_package_id || 'in.govcareer.app' }}
+      MIN_VERSION_CODE: ${{ github.event.inputs.min_version_code || '3' }}
+      API_BASE_URL: 'https://govcarrer-1.onrender.com/'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK 35
+        uses: android-actions/setup-android@v3
+
+      - name: Install build-tools 35.0.0 and platform android-35
+        run: |
+          yes | sdkmanager "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Validate production backend URL
+        run: |
+          if [ "$API_BASE_URL" != "https://govcarrer-1.onrender.com/" ]; then
+            echo "::error::Invalid API_BASE_URL '$API_BASE_URL'. Production builds must target https://govcarrer-1.onrender.com/."
+            exit 1
+          fi
+          echo "Verified API_BASE_URL=$API_BASE_URL"
+
+      - name: Provision and strictly validate google-services.json (mandatory)
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          EXPECTED_FIREBASE_PROJECT_ID: 'skillful-braid-cqvh5'
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/google-services.json
+          elif [ ! -f android/app/google-services.json ]; then
+            echo "::error::Missing required secret GOOGLE_SERVICES_JSON_BASE64. Production release builds require the Android client google-services.json for project '$EXPECTED_FIREBASE_PROJECT_ID' and package '$EXPECTED_PACKAGE_ID'."
+            exit 1
+          fi
+
+          python3 - <<'PYEOF'
+          import json, os, sys
+
+          path = "android/app/google-services.json"
+          expected_project = os.environ["EXPECTED_FIREBASE_PROJECT_ID"]
+          expected_pkg = os.environ["EXPECTED_PACKAGE_ID"]
+          out_sha1 = os.path.join(os.environ["RUNNER_TEMP"], "gs-oauth-sha1.txt")
+
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          if data.get("type") == "service_account" or "private_key" in data:
+              print("::error::SECURITY VIOLATION: google-services.json contains a Firebase service-account private key!")
+              sys.exit(1)
+
+          project_id = (data.get("project_info") or {}).get("project_id", "")
+          if project_id != expected_project:
+              print(f"::error::Firebase project_id mismatch: got '{project_id}', expected '{expected_project}'.")
+              sys.exit(1)
+
+          matched_client = None
+          for c in data.get("client") or []:
+              pkg = ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name", "")
+              if pkg == expected_pkg:
+                  matched_client = c
+                  break
+
+          if not matched_client:
+              print(f"::error::No Android client entry found for package_name '{expected_pkg}' in google-services.json.")
+              sys.exit(1)
+
+          sha1_hashes = []
+          for oc in matched_client.get("oauth_client") or []:
+              if oc.get("client_type") == 1:
+                  h = ((oc.get("android_info") or {}).get("certificate_hash") or "").replace(":", "").strip().lower()
+                  if h:
+                      sha1_hashes.append(h)
+
+          with open(out_sha1, "w", encoding="utf-8") as f:
+              for h in sorted(set(sha1_hashes)):
+                  f.write(h + "\n")
+
+          print(f"Validated google-services.json: project_id={project_id}, package_name={expected_pkg}, oauth_sha1_count={len(set(sha1_hashes))}")
+          if not sha1_hashes:
+              print("::warning::No Android OAuth client (client_type=1) SHA-1 certificate_hash found in google-services.json. Add the production signing SHA-1 and SHA-256 in Firebase Console for Google Sign-In.")
+          PYEOF
+
+      - name: Run Android unit tests and lint
+        working-directory: android
+        run: |
+          if [ -x ./gradlew ]; then
+            GRADLE_CMD=./gradlew
+          else
+            GRADLE_CMD=gradle
+          fi
+          "$GRADLE_CMD" testDebugUnitTest lintRelease --no-daemon -PGOVCAREER_API_BASE_URL="$API_BASE_URL"
+
+      - name: Upload unit test and lint reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: govcareer-android-failure-reports
+          path: |
+            android/app/build/reports/lint-results-release.*
+            android/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Verify signing secrets and decode keystore to runner temp
+        env:
+          KEYSTORE_B64: ${{ secrets.GOVCAREER_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.GOVCAREER_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.GOVCAREER_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.GOVCAREER_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing required signing secrets (GOVCAREER_KEYSTORE_BASE64, GOVCAREER_KEYSTORE_PASSWORD, GOVCAREER_KEY_ALIAS, GOVCAREER_KEY_PASSWORD). Refusing to produce a debug-signed release."
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/govcareer-release.p12"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded keystore is empty. Verify GOVCAREER_KEYSTORE_BASE64."
+            exit 1
+          fi
+          echo "GOVCAREER_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Assemble signed release APK
+        working-directory: android
+        env:
+          GOVCAREER_KEYSTORE_PASSWORD: ${{ secrets.GOVCAREER_KEYSTORE_PASSWORD }}
+          GOVCAREER_KEY_ALIAS: ${{ secrets.GOVCAREER_KEY_ALIAS }}
+          GOVCAREER_KEY_PASSWORD: ${{ secrets.GOVCAREER_KEY_PASSWORD }}
+        run: |
+          if [ -x ./gradlew ]; then
+            GRADLE_CMD=./gradlew
+          else
+            GRADLE_CMD=gradle
+          fi
+          "$GRADLE_CMD" assembleRelease --no-daemon -PGOVCAREER_API_BASE_URL="$API_BASE_URL"
+
+      - name: Verify APK alignment, signature, package ID, versionCode, SDK levels, and SHA-256
+        env:
+          EXPECTED_CERT_SHA256: ${{ secrets.GOVCAREER_EXPECTED_CERT_SHA256 }}
+        run: |
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Expected signed release APK not found at $APK_PATH"
+            exit 1
+          fi
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+          if [ ! -d "$BUILD_TOOLS" ]; then
+            echo "::error::Android build-tools 35.0.0 not found under $SDK_ROOT"
+            exit 1
+          fi
+
+          echo "=== Verifying APK archive contents ==="
+          ARCHIVE_LIST="$(unzip -l "$APK_PATH")"
+          echo "$ARCHIVE_LIST" | grep -qE '[[:space:]]AndroidManifest\.xml$' || { echo "::error::Missing AndroidManifest.xml in APK"; exit 1; }
+          echo "$ARCHIVE_LIST" | grep -qE '[[:space:]]classes[0-9]*\.dex$' || { echo "::error::Missing classes.dex in APK"; exit 1; }
+
+          echo "=== Verifying 4-byte zip alignment ==="
+          "$BUILD_TOOLS/zipalign" -c 4 "$APK_PATH"
+
+          echo "=== Verifying cryptographic APK signature (v2/v3) ==="
+          SIG_OUTPUT="$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK_PATH")"
+          echo "$SIG_OUTPUT"
+          if echo "$SIG_OUTPUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK is signed with an Android Debug certificate!"
+            exit 1
+          fi
+          CERT_SHA256="$(echo "$SIG_OUTPUT" | sed -n 's/.*SHA-256 digest:[[:space:]]*\([a-fA-F0-9]*\).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+          CERT_SHA1="$(echo "$SIG_OUTPUT" | sed -n 's/.*SHA-1 digest:[[:space:]]*\([a-fA-F0-9]*\).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$CERT_SHA256" ] || [ -z "$CERT_SHA1" ]; then
+            echo "::error::Could not extract signing certificate SHA-1 / SHA-256 digests."
+            exit 1
+          fi
+          if [ -n "$EXPECTED_CERT_SHA256" ]; then
+            NORM_EXPECTED="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n ' | tr '[:upper:]' '[:lower:]')"
+            if [ "$CERT_SHA256" != "$NORM_EXPECTED" ]; then
+              echo "::error::Signing certificate continuity mismatch: got $CERT_SHA256, expected $NORM_EXPECTED"
+              exit 1
+            fi
+            echo "Signing certificate matches GOVCAREER_EXPECTED_CERT_SHA256."
+          fi
+          OAUTH_SHA1_FILE="$RUNNER_TEMP/gs-oauth-sha1.txt"
+          OAUTH_SHA1_MATCH="unknown"
+          if [ -s "$OAUTH_SHA1_FILE" ]; then
+            if grep -qx "$CERT_SHA1" "$OAUTH_SHA1_FILE"; then
+              OAUTH_SHA1_MATCH="matched"
+              echo "Production signing SHA-1 matches a registered Android OAuth client in google-services.json."
+            else
+              OAUTH_SHA1_MATCH="mismatch"
+              echo "::warning::Production signing SHA-1 ($CERT_SHA1) is NOT registered in google-services.json oauth_client entries. Add SHA-1 ($CERT_SHA1) and SHA-256 ($CERT_SHA256) in Firebase Console -> skillful-braid-cqvh5 -> Android app (in.govcareer.app) and re-download google-services.json for Google Sign-In."
+            fi
+          else
+            OAUTH_SHA1_MATCH="missing"
+            echo "::warning::No registered Android OAuth SHA-1 found in google-services.json. Add SHA-1 ($CERT_SHA1) and SHA-256 ($CERT_SHA256) in Firebase Console for Google Sign-In."
+          fi
+
+          echo "=== Inspecting package metadata ==="
+          if [ -x "$BUILD_TOOLS/aapt" ]; then
+            BADGING="$("$BUILD_TOOLS/aapt" dump badging "$APK_PATH")"
+          elif [ -x "$BUILD_TOOLS/aapt2" ]; then
+            BADGING="$("$BUILD_TOOLS/aapt2" dump badging "$APK_PATH")"
+          else
+            echo "::error::Neither aapt nor aapt2 found in $BUILD_TOOLS"
+            exit 1
+          fi
+          PKG_LINE="$(echo "$BADGING" | grep -m1 '^package:')"
+          echo "$PKG_LINE"
+          PKG_NAME="$(echo "$PKG_LINE" | sed -n "s/.*name='\([^']*\)'.*/\1/p" | head -n 1)"
+          VER_CODE="$(echo "$PKG_LINE" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          VER_NAME="$(echo "$PKG_LINE" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          MIN_SDK="$(echo "$BADGING" | sed -n "s/^sdkVersion:'\([^']*\)'.*/\1/p" | head -n 1)"
+          TARGET_SDK="$(echo "$BADGING" | sed -n "s/^targetSdkVersion:'\([^']*\)'.*/\1/p" | head -n 1)"
+
+          if [ "$PKG_NAME" != "$EXPECTED_PACKAGE_ID" ]; then
+            echo "::error::Package ID mismatch: got '$PKG_NAME', expected '$EXPECTED_PACKAGE_ID'"
+            exit 1
+          fi
+          if [ -z "$VER_CODE" ] || [ "$VER_CODE" -lt "$MIN_VERSION_CODE" ]; then
+            echo "::error::versionCode '$VER_CODE' must be >= $MIN_VERSION_CODE"
+            exit 1
+          fi
+          if [ -z "$MIN_SDK" ] || [ "$MIN_SDK" -lt 26 ]; then
+            echo "::error::minSdkVersion '$MIN_SDK' must be >= 26"
+            exit 1
+          fi
+          if [ -z "$TARGET_SDK" ] || [ "$TARGET_SDK" -lt 35 ]; then
+            echo "::error::targetSdkVersion '$TARGET_SDK' must be >= 35"
+            exit 1
+          fi
+
+          SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          FILE_SIZE="$(stat -c%s "$APK_PATH")"
+          RELEASE_APK_NAME="GovCareer-v${VER_NAME}-${VER_CODE}.apk"
+          echo "$SHA256  $RELEASE_APK_NAME" > "$RUNNER_TEMP/app-release.apk.sha256"
+
+          cat > "$RUNNER_TEMP/release-metadata.json" <<EOF
+          {
+            "packageName": "$PKG_NAME",
+            "firebaseProjectId": "skillful-braid-cqvh5",
+            "versionName": "$VER_NAME",
+            "versionCode": $VER_CODE,
+            "minSdkVersion": $MIN_SDK,
+            "targetSdkVersion": $TARGET_SDK,
+            "fileName": "$RELEASE_APK_NAME",
+            "fileSizeBytes": $FILE_SIZE,
+            "sha256": "$SHA256",
+            "signingCertSha1": "$CERT_SHA1",
+            "signingCertSha256": "$CERT_SHA256",
+            "googleOAuthSha1Status": "$OAUTH_SHA1_MATCH",
+            "apiBaseUrl": "$API_BASE_URL",
+            "builtAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+            "gitSha": "${{ github.sha }}",
+            "autoPublish": false
+          }
+          EOF
+
+          {
+            echo "### Verified Android Release Build"
+            echo "- **Package ID:** \`$PKG_NAME\`"
+            echo "- **Firebase Project:** \`skillful-braid-cqvh5\`"
+            echo "- **Version:** \`v$VER_NAME ($VER_CODE)\`"
+            echo "- **SDKs:** \`minSdk $MIN_SDK / targetSdk $TARGET_SDK\`"
+            echo "- **Size:** \`$FILE_SIZE bytes\`"
+            echo "- **APK SHA-256:** \`$SHA256\`"
+            echo "- **Signing Cert SHA-1:** \`$CERT_SHA1\`"
+            echo "- **Signing Cert SHA-256:** \`$CERT_SHA256\`"
+            echo "- **OAuth SHA-1 Match in google-services.json:** \`$OAUTH_SHA1_MATCH\`"
+            echo "- **Backend URL:** \`$API_BASE_URL\`"
+            echo "- **Auto-publish:** Disabled (requires manual Super Admin upload/approve/publish)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cp "$APK_PATH" "$RUNNER_TEMP/$RELEASE_APK_NAME"
+          echo "RELEASE_APK_NAME=$RELEASE_APK_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload verified release APK artifact (no auto-publish)
+        uses: actions/upload-artifact@v4
+        with:
+          name: govcareer-signed-release-apk
+          path: |
+            ${{ runner.temp }}/${{ env.RELEASE_APK_NAME }}
+            ${{ runner.temp }}/app-release.apk.sha256
+            ${{ runner.temp }}/release-metadata.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Shred temporary keystore and decoded Firebase config
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/govcareer-release.p12" ]; then
+            shred -u "$RUNNER_TEMP/govcareer-release.p12" 2>/dev/null || rm -f "$RUNNER_TEMP/govcareer-release.p12"
+          fi
+          if [ -f "$RUNNER_TEMP/gs-oauth-sha1.txt" ]; then
+            rm -f "$RUNNER_TEMP/gs-oauth-sha1.txt"
+          fi
+          if [ -n "${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}" ] && [ -f android/app/google-services.json ]; then
+            shred -u android/app/google-services.json 2>/dev/null || rm -f android/app/google-services.json
+          fi

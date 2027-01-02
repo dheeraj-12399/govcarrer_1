@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BellRing,
   CheckCircle2,
+  Copy,
   Database,
   Eye,
   FileCheck2,
@@ -46,6 +47,8 @@ function formatBytes(bytes: number): string {
 
 interface ApkValidationReport {
   valid: boolean;
+  fileName?: string | null;
+  validatedAt?: string;
   fileSha256: string;
   fileSizeBytes: number;
   manifest: {
@@ -64,12 +67,27 @@ interface ApkValidationReport {
     validFrom: string | null;
     validTo: string | null;
     isDebugSigned: boolean;
+    certExpired?: boolean;
+    certNotYetValid?: boolean;
+    signatureBlockMalformed?: boolean;
+    cryptographicDigestVerified?: boolean;
   };
   existingHighestVersionCode: number;
   expectedPackageId: string;
   certPinConfigured: boolean;
+  historyCheckStatus?: 'ok' | 'unavailable';
   errors: string[];
+  errorCodes?: string[];
   warnings: string[];
+}
+
+async function computeClientSha256Hex(file: File): Promise<string> {
+  if (!globalThis.crypto?.subtle) return '';
+  const buf = await file.arrayBuffer();
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 function sdkToLabel(minSdk: number | null | undefined): string {
@@ -113,7 +131,10 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
 
   // APK upload state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fileGenRef = useRef(0);
   const [apkFile, setApkFile] = useState<File | null>(null);
+  const [clientSha256, setClientSha256] = useState('');
+  const [clientHashing, setClientHashing] = useState(false);
   const [versionName, setVersionName] = useState('');
   const [versionCode, setVersionCode] = useState('');
   const [minSupportedCode, setMinSupportedCode] = useState('1');
@@ -123,8 +144,36 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
   const [releaseNotes, setReleaseNotes] = useState('');
   const [validating, setValidating] = useState(false);
   const [validationReport, setValidationReport] = useState<ApkValidationReport | null>(null);
+  const [requestFailure, setRequestFailure] = useState<{ kind: 'network' | 'server'; message: string } | null>(null);
   const [uploading, setUploading] = useState(false);
   const [actionId, setActionId] = useState<string | null>(null);
+  const [verifyingStorage, setVerifyingStorage] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [restoredVerifiedIds, setRestoredVerifiedIds] = useState<Set<string>>(() => new Set());
+  const [expandedShaIds, setExpandedShaIds] = useState<Set<string>>(() => new Set());
+  const [copiedShaId, setCopiedShaId] = useState<string | null>(null);
+  const [storageHealth, setStorageHealth] = useState<{
+    provider: string;
+    reachable: boolean;
+    pushAllowed?: boolean | null;
+    releaseTagPresent?: boolean | null;
+    assetCount?: number | null;
+    rateLimitRemaining?: number | null;
+    checkedAt: string;
+    detail: string;
+  } | null>(null);
+  const [verifySummary, setVerifySummary] = useState<{
+    checkedAt: string;
+    totalRecords: number;
+    availableCount: number;
+    missingCount: number;
+    integrityFailureCount: number;
+    errorCount: number;
+    durableAcrossRestarts?: boolean;
+  } | null>(null);
+  const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<AndroidAppRelease | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
 
   // Release preview & policy modal state
   const [previewRelease, setPreviewRelease] = useState<AndroidAppRelease | null>(null);
@@ -166,6 +215,9 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
         if (data.diagnostics) {
           setDiagnostics(data.diagnostics as ReleaseDiagnostics);
         }
+        if (data.storageHealth) {
+          setStorageHealth(data.storageHealth);
+        }
         if (!res.ok) {
           throw new Error(data.error || `Unable to load Android APK releases (HTTP ${res.status}).`);
         }
@@ -197,6 +249,59 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
     void loadData();
   }, [loadData]);
 
+  const resetFormAndReport = (clearMessages = true) => {
+    setValidationReport(null);
+    setRequestFailure(null);
+    setClientSha256('');
+    setClientHashing(false);
+    setVersionName('');
+    setVersionCode('');
+    setMinSupportedCode('1');
+    setIsMandatory(false);
+    setSupportedAndroid('Android 8.0+ (API 26+)');
+    setSigningCertSha256('');
+    setReleaseNotes('');
+    if (clearMessages) {
+      onErrorMessage('');
+      onSuccessMessage('');
+    }
+  };
+
+  const handleResetApkSelection = () => {
+    fileGenRef.current += 1;
+    setApkFile(null);
+    setValidating(false);
+    setUploading(false);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    resetFormAndReport(true);
+  };
+
+  const handleApkFileChange = (nextFile: File | null) => {
+    const gen = ++fileGenRef.current;
+    setApkFile(nextFile);
+    setValidating(false);
+    resetFormAndReport(true);
+    if (!nextFile) return;
+
+    setClientHashing(true);
+    void computeClientSha256Hex(nextFile)
+      .then((hash) => {
+        if (fileGenRef.current === gen) {
+          setClientSha256(hash);
+        }
+      })
+      .catch(() => {
+        if (fileGenRef.current === gen) {
+          setClientSha256('');
+        }
+      })
+      .finally(() => {
+        if (fileGenRef.current === gen) {
+          setClientHashing(false);
+        }
+      });
+  };
+
   const handleValidateApk = async () => {
     if (!apkFile) {
       onErrorMessage('Select a signed Android .apk binary file first.');
@@ -206,22 +311,43 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
       onErrorMessage('Only .apk files are accepted.');
       return;
     }
+    const gen = fileGenRef.current;
     setValidating(true);
     setValidationReport(null);
+    setRequestFailure(null);
     onErrorMessage('');
     onSuccessMessage('');
     try {
       const buf = await apkFile.arrayBuffer();
-      const res = await authFetch('/api/admin/releases/validate', {
+      const qs = new URLSearchParams({ fileName: apkFile.name });
+      const res = await authFetch(`/api/admin/releases/validate?${qs.toString()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/vnd.android.package-archive' },
         body: buf,
       });
-      const data = (await res.json().catch(() => ({}))) as ApkValidationReport & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || `APK validation request failed (HTTP ${res.status}).`);
+      const data = (await res.json().catch(() => null)) as (ApkValidationReport & { error?: string }) | null;
+      if (fileGenRef.current !== gen) return;
+      if (!data || typeof data !== 'object') {
+        const msg = `Server returned an unreadable response (HTTP ${res.status}). No validation result was recorded.`;
+        setRequestFailure({ kind: 'server', message: msg });
+        onErrorMessage(msg);
+        return;
       }
-      setValidationReport(data);
+      if (Array.isArray(data.errors) && typeof data.fileSha256 === 'string') {
+        setValidationReport({
+          ...data,
+          fileName: data.fileName || apkFile.name,
+          validatedAt: data.validatedAt || new Date().toISOString(),
+        });
+      }
+      if (!res.ok) {
+        const msg = data.error || `APK validation request failed (HTTP ${res.status}).`;
+        if (!Array.isArray(data.errors) || typeof data.fileSha256 !== 'string') {
+          setRequestFailure({ kind: 'server', message: msg });
+        }
+        onErrorMessage(msg);
+        return;
+      }
       if (data.manifest) {
         setVersionName(data.manifest.versionName || '');
         setVersionCode(String(data.manifest.versionCode || ''));
@@ -235,15 +361,23 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
       }
       if (data.valid) {
         onSuccessMessage(
-          `APK validation passed (${data.manifest?.packageName} v${data.manifest?.versionName}, code ${data.manifest?.versionCode}). Ready to upload & stage.`
+          `Validation passed for ${apkFile.name} (${data.manifest?.packageName} v${data.manifest?.versionName}, code ${data.manifest?.versionCode}). Ready to upload & stage.`
         );
       } else {
-        onErrorMessage(data.errors?.[0] || 'APK failed validation checks. Review the report below.');
+        onErrorMessage(data.errors?.[0] || 'APK failed validation checks. Review the latest report below.');
       }
     } catch (err) {
-      onErrorMessage(err instanceof Error ? err.message : 'Unable to validate APK.');
+      if (fileGenRef.current !== gen) return;
+      const msg =
+        err instanceof Error && err.message
+          ? `Network or request failure while validating APK: ${err.message}`
+          : 'Network error while validating APK. Check your connection and retry.';
+      setRequestFailure({ kind: 'network', message: msg });
+      onErrorMessage(msg);
     } finally {
-      setValidating(false);
+      if (fileGenRef.current === gen) {
+        setValidating(false);
+      }
     }
   };
 
@@ -257,11 +391,14 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
       onErrorMessage('Only .apk files are accepted.');
       return;
     }
+    const gen = fileGenRef.current;
     setUploading(true);
+    setRequestFailure(null);
     onErrorMessage('');
     onSuccessMessage('');
     try {
       const qs = new URLSearchParams({
+        fileName: apkFile.name,
         packageName: validationReport?.manifest?.packageName || 'in.govcareer.app',
         versionName: versionName.trim(),
         versionCode: versionCode.trim(),
@@ -277,15 +414,24 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
         headers: { 'Content-Type': 'application/vnd.android.package-archive' },
         body: buf,
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await res.json().catch(() => null);
+      if (fileGenRef.current !== gen) return;
       if (!res.ok) {
-        if (Array.isArray(data.errors) && data.errors.length > 0) {
+        if (
+          data &&
+          typeof data === 'object' &&
+          Array.isArray(data.errors) &&
+          data.errors.length > 0 &&
+          typeof data.fileSha256 === 'string'
+        ) {
           setValidationReport({
             valid: false,
-            fileSha256: validationReport?.fileSha256 || '',
-            fileSizeBytes: apkFile.size,
-            manifest: data.manifest || validationReport?.manifest || null,
-            signing: data.signing || validationReport?.signing || {
+            fileName: data.fileName || apkFile.name,
+            validatedAt: data.validatedAt || new Date().toISOString(),
+            fileSha256: data.fileSha256,
+            fileSizeBytes: typeof data.fileSizeBytes === 'number' ? data.fileSizeBytes : apkFile.size,
+            manifest: data.manifest || null,
+            signing: data.signing || {
               signingScheme: 'none',
               certSha256: '',
               subject: '',
@@ -294,33 +440,47 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
               validTo: null,
               isDebugSigned: false,
             },
-            existingHighestVersionCode: validationReport?.existingHighestVersionCode || 0,
-            expectedPackageId: validationReport?.expectedPackageId || 'in.govcareer.app',
-            certPinConfigured: validationReport?.certPinConfigured || false,
+            existingHighestVersionCode:
+              typeof data.existingHighestVersionCode === 'number' ? data.existingHighestVersionCode : 0,
+            expectedPackageId: typeof data.expectedPackageId === 'string' ? data.expectedPackageId : 'in.govcareer.app',
+            certPinConfigured: Boolean(data.certPinConfigured),
+            historyCheckStatus: data.historyCheckStatus === 'unavailable' ? 'unavailable' : 'ok',
             errors: data.errors as string[],
+            errorCodes: Array.isArray(data.errorCodes) ? (data.errorCodes as string[]) : [],
             warnings: Array.isArray(data.warnings) ? (data.warnings as string[]) : [],
           });
+        } else {
+          setValidationReport(null);
+          setRequestFailure({
+            kind: 'server',
+            message: (data && data.error) || `APK upload request failed (HTTP ${res.status}).`,
+          });
         }
-        throw new Error(data.error || 'APK upload failed.');
+        onErrorMessage((data && data.error) || `APK upload failed (HTTP ${res.status}).`);
+        return;
       }
-      const uploadedRel = data.release as AndroidAppRelease | undefined;
+      const uploadedRel = data?.release as AndroidAppRelease | undefined;
       onSuccessMessage(
-        `Uploaded APK v${uploadedRel?.versionName || versionName.trim()} (${uploadedRel?.versionCode || versionCode.trim()}) — manifest, signature & SHA-256 verified and staged for approval.`
+        `Uploaded APK ${apkFile.name} as v${uploadedRel?.versionName || versionName.trim()} (${uploadedRel?.versionCode || versionCode.trim()}) — manifest, certificate & SHA-256 checked and staged for approval.`
       );
+      fileGenRef.current += 1;
       setApkFile(null);
-      setValidationReport(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
-      setVersionName('');
-      setVersionCode('');
-      setReleaseNotes('');
-      setSigningCertSha256('');
-      setIsMandatory(false);
+      resetFormAndReport(false);
       await loadData();
       onRefreshAudit?.();
     } catch (err) {
-      onErrorMessage(err instanceof Error ? err.message : 'APK upload failed.');
+      if (fileGenRef.current !== gen) return;
+      const msg =
+        err instanceof Error && err.message
+          ? `Network or request failure while uploading APK: ${err.message}`
+          : 'Network error while uploading APK. Check your connection and retry.';
+      setRequestFailure({ kind: 'network', message: msg });
+      onErrorMessage(msg);
     } finally {
-      setUploading(false);
+      if (fileGenRef.current === gen) {
+        setUploading(false);
+      }
     }
   };
 
@@ -378,6 +538,135 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
       onErrorMessage(err instanceof Error ? err.message : `Unable to ${action} release.`);
     } finally {
       setActionId(null);
+    }
+  };
+
+  const handleVerifyAllBinaries = async () => {
+    if (!isSuperAdmin) return;
+    setVerifyingStorage(true);
+    onErrorMessage('');
+    onSuccessMessage('');
+    try {
+      const res = await authFetch('/api/admin/releases/verify-storage', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Storage verification failed (HTTP ${res.status}).`);
+      if (Array.isArray(data.items)) setReleases(data.items as AndroidAppRelease[]);
+      if (data.diagnostics) setDiagnostics(data.diagnostics as ReleaseDiagnostics);
+      if (data.storageHealth) setStorageHealth(data.storageHealth);
+      if (data.summary) setVerifySummary(data.summary);
+      const s = data.summary;
+      if (s) {
+        onSuccessMessage(
+          `Integrity check complete: ${s.availableCount} verified, ${s.missingCount} missing, ${s.integrityFailureCount} verification failure(s), ${s.errorCount} pending/error.`
+        );
+      }
+      onRefreshAudit?.();
+    } catch (err) {
+      onErrorMessage(err instanceof Error ? err.message : 'Unable to verify release storage.');
+    } finally {
+      setVerifyingStorage(false);
+    }
+  };
+
+  const handleVerifySingleRelease = async (rel: AndroidAppRelease) => {
+    if (!isSuperAdmin) return;
+    setVerifyingId(rel.id);
+    onErrorMessage('');
+    onSuccessMessage('');
+    try {
+      const res = await authFetch(`/api/admin/releases/${encodeURIComponent(rel.id)}/verify`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Verification failed for ${rel.id} (HTTP ${res.status}).`);
+      if (data.release) {
+        const updated = data.release as AndroidAppRelease;
+        setReleases((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      }
+      const v = data.verification as { integrityStatus?: string; sha256Verified?: boolean; reason?: string } | undefined;
+      if (v?.integrityStatus === 'available' && v.sha256Verified) {
+        onSuccessMessage(`Release ${rel.id} verified against persistent storage (exact SHA-256 match).`);
+      } else if (v?.integrityStatus === 'missing') {
+        onErrorMessage(`Missing Binary: Original APK for ${rel.id} was not found in storage. Recover it from an authentic backup.`);
+      } else if (v?.integrityStatus === 'integrity_failure') {
+        onErrorMessage(`Verification Failed for ${rel.id}: ${v.reason || 'SHA-256 or byte-size mismatch.'}`);
+      } else {
+        onErrorMessage(`Verification Pending / Error for ${rel.id}: ${v?.reason || 'Unable to verify binary right now.'}`);
+      }
+      onRefreshAudit?.();
+    } catch (err) {
+      onErrorMessage(err instanceof Error ? err.message : 'Unable to verify release binary.');
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const toggleExpandSha = (id: string) => {
+    setExpandedShaIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleCopySha = async (id: string, sha256: string) => {
+    try {
+      await navigator.clipboard.writeText(sha256);
+      setCopiedShaId(id);
+      setTimeout(() => setCopiedShaId((curr) => (curr === id ? null : curr)), 1800);
+    } catch {
+      onErrorMessage('Unable to copy checksum in this browser context.');
+    }
+  };
+
+  const handleBeginRestore = (rel: AndroidAppRelease) => {
+    setRestoreTarget(rel);
+    if (restoreFileInputRef.current) {
+      restoreFileInputRef.current.value = '';
+      restoreFileInputRef.current.click();
+    }
+  };
+
+  const handleRestoreFileSelected = async (file: File | null) => {
+    const target = restoreTarget;
+    setRestoreTarget(null);
+    if (!file || !target) return;
+    if (!file.name.toLowerCase().endsWith('.apk')) {
+      onErrorMessage('Only .apk files can be used to restore a historical binary.');
+      return;
+    }
+    setRestoringId(target.id);
+    onErrorMessage('');
+    onSuccessMessage('');
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await authFetch(`/api/admin/releases/${encodeURIComponent(target.id)}/restore-binary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/vnd.android.package-archive' },
+        body: buf,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Binary restoration rejected (HTTP ${res.status}).`);
+      }
+      setRestoredVerifiedIds((prev) => {
+        const next = new Set(prev);
+        next.add(target.id);
+        return next;
+      });
+      onSuccessMessage(
+        data.alreadyPresent
+          ? `Binary for ${target.id} is already present and SHA-256 verified.`
+          : `Restored and Verified exact binary for ${target.id} (${target.fileName}) without modifying historical metadata.`
+      );
+      await loadData();
+      onRefreshAudit?.();
+    } catch (err) {
+      onErrorMessage(err instanceof Error ? err.message : 'Unable to restore APK binary.');
+    } finally {
+      setRestoringId(null);
+      if (restoreFileInputRef.current) restoreFileInputRef.current.value = '';
     }
   };
 
@@ -537,23 +826,64 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     Release System Diagnostics
                   </h3>
                 </div>
-                <span className="text-[11px] text-[#77718B] font-mono-num">
-                  Last refresh:{' '}
-                  {diagnostics.lastSuccessfulRefresh
-                    ? new Date(diagnostics.lastSuccessfulRefresh).toLocaleString()
-                    : 'Not yet'}
-                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      disabled={verifyingStorage}
+                      onClick={() => void handleVerifyAllBinaries()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F3EEFF] border border-[#D9C8FF] text-[#7050D8] text-[11px] font-semibold cursor-pointer hover:bg-[#EAE1FF] disabled:opacity-60"
+                    >
+                      {verifyingStorage ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="w-3 h-3" />
+                      )}
+                      {verifyingStorage ? 'Verifying SHA-256…' : 'Verify All Binaries (SHA-256)'}
+                    </button>
+                  )}
+                  <span className="text-[11px] text-[#77718B] font-mono-num">
+                    Last refresh:{' '}
+                    {diagnostics.lastSuccessfulRefresh
+                      ? new Date(diagnostics.lastSuccessfulRefresh).toLocaleString()
+                      : 'Not yet'}
+                  </span>
+                </div>
               </div>
 
               {(diagnostics.collectionAccess === 'fallback_published_only' ||
                 diagnostics.missingBinaryObjects.some((m) => m.status === 'published') ||
+                (diagnostics.integrityFailureCount || 0) > 0 ||
+                diagnostics.durableAcrossRestarts === false ||
                 diagnostics.duplicatePublishedCount > 1) && (
-                <div className="rounded-2xl bg-[#FEF3C7] border border-[#FDE68A] p-3.5 flex items-start gap-2.5 text-xs text-[#92400E]">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309]" />
+                <div
+                  className={`rounded-2xl p-3.5 flex items-start gap-2.5 text-xs border ${
+                    (diagnostics.integrityFailureCount || 0) > 0
+                      ? 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                      : 'bg-[#FEF3C7] border-[#FDE68A] text-[#92400E]'
+                  }`}
+                >
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      (diagnostics.integrityFailureCount || 0) > 0 ? 'text-[#B91C1C]' : 'text-[#B45309]'
+                    }`}
+                  />
                   <div className="space-y-1">
                     <p className="font-semibold">{diagnostics.recoveryStatus}</p>
-                    {diagnostics.note && <p className="text-[11px] text-[#92400E]/90">{diagnostics.note}</p>}
+                    {diagnostics.note && <p className="text-[11px] opacity-90">{diagnostics.note}</p>}
                   </div>
+                </div>
+              )}
+
+              {verifySummary && (
+                <div className="rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 px-3.5 py-2.5 text-[11px] flex flex-wrap items-center justify-between gap-2 text-[#211B35]">
+                  <span className="font-semibold">
+                    Live SHA-256 audit ({new Date(verifySummary.checkedAt).toLocaleTimeString()}):
+                  </span>
+                  <span className="font-mono-num">
+                    {verifySummary.availableCount} available · {verifySummary.missingCount} missing ·{' '}
+                    {verifySummary.integrityFailureCount} integrity failure(s) · {verifySummary.errorCount} error(s)
+                  </span>
                 </div>
               )}
 
@@ -594,17 +924,23 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                   <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">APK Storage</p>
                   <p
                     className={`mt-1 font-bold ${
-                      diagnostics.storageStatus === 'persistent_dir_ready' || diagnostics.storageStatus === 'gcs_configured'
+                      diagnostics.storageStatus === 'durable_storage_ready' ||
+                      diagnostics.storageStatus === 'persistent_dir_ready'
                         ? 'text-[#15803D]'
-                        : diagnostics.storageStatus === 'missing_objects'
+                        : diagnostics.storageStatus === 'missing_objects' ||
+                          diagnostics.storageStatus === 'integrity_failure'
                         ? 'text-[#B91C1C]'
                         : 'text-[#B45309]'
                     }`}
                   >
-                    {diagnostics.storageStatus === 'missing_objects'
+                    {diagnostics.storageStatus === 'integrity_failure'
+                      ? 'Integrity Failure'
+                      : diagnostics.storageStatus === 'missing_objects'
                       ? 'Binary Missing'
-                      : diagnostics.storageMode === 'gcs_bucket'
-                      ? 'GCS Configured'
+                      : diagnostics.storageMode === 'github_releases'
+                      ? 'GitHub Releases (Durable)'
+                      : diagnostics.storageMode === 's3_compatible'
+                      ? 'S3-Compatible (Durable)'
                       : diagnostics.storageMode === 'persistent_env_dir'
                       ? 'Persistent Dir Ready'
                       : 'Ephemeral Local Disk'}
@@ -612,16 +948,48 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                 </div>
               </div>
 
+              {storageHealth && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                    storageHealth.reachable && storageHealth.pushAllowed !== false
+                      ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]'
+                      : 'bg-[#FEF3C7] border-[#FDE68A] text-[#92400E]'
+                  }`}
+                >
+                  <span className="font-semibold">
+                    Storage Provider Health ({storageHealth.provider.replace(/_/g, ' ')}):{' '}
+                    {storageHealth.reachable ? 'Reachable' : 'Unreachable'}
+                    {storageHealth.pushAllowed === true
+                      ? ' · Write Enabled'
+                      : storageHealth.pushAllowed === false
+                      ? ' · Write Blocked'
+                      : ''}
+                    {typeof storageHealth.rateLimitRemaining === 'number'
+                      ? ` · Rate Limit ${storageHealth.rateLimitRemaining}`
+                      : ''}
+                  </span>
+                  <span className="text-[11px] opacity-90">{storageHealth.detail}</span>
+                </div>
+              )}
+
               {diagnostics.missingBinaryObjects.length > 0 && (
-                <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] p-3 text-[11px] text-[#B91C1C] space-y-1">
-                  <p className="font-semibold">Missing APK Binary Objects ({diagnostics.missingBinaryObjects.length}):</p>
+                <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] p-3.5 text-[11px] text-[#B91C1C] space-y-2">
+                  <p className="font-semibold">
+                    Missing / Unverified APK Binary Objects ({diagnostics.missingBinaryObjects.length}):
+                  </p>
                   <ul className="space-y-0.5 font-mono-num">
                     {diagnostics.missingBinaryObjects.map((m) => (
                       <li key={m.id}>
-                        {m.id} · v{m.versionName} ({m.versionCode}) · {m.fileName} · {m.sha256.slice(0, 12)}…
+                        {m.id} · v{m.versionName} ({m.versionCode}) · {m.fileName} · {m.sha256.slice(0, 12)}… ·{' '}
+                        <span className="font-sans font-semibold uppercase">
+                          {m.integrityStatus === 'integrity_failure' ? 'VERIFICATION FAILED' : 'MISSING BINARY'}
+                        </span>
                       </li>
                     ))}
                   </ul>
+                  <p className="text-[11px] text-[#7F1D1D] leading-relaxed">
+                    Historical Firestore records are preserved untouched. If an original APK is not available in an authentic backup, keep its status as <strong>Missing Binary</strong> — never fabricate a replacement, rename a newer build, or modify its recorded SHA-256 checksum.
+                  </p>
                 </div>
               )}
             </div>
@@ -695,10 +1063,7 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     ref={fileInputRef}
                     type="file"
                     accept=".apk,application/vnd.android.package-archive"
-                    onChange={(e) => {
-                      setApkFile(e.target.files?.[0] || null);
-                      setValidationReport(null);
-                    }}
+                    onChange={(e) => handleApkFileChange(e.target.files?.[0] || null)}
                     className="h-10 px-3 py-2 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs"
                   />
                   <input
@@ -708,6 +1073,38 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     className="h-10 px-3 rounded-xl bg-[#FAF9FD] border border-[#7050D8]/15 text-xs font-mono-num"
                   />
                 </div>
+                {apkFile && (
+                  <div className="rounded-2xl bg-[#FAF9FD] border border-[#7050D8]/20 p-3.5 flex flex-wrap items-start justify-between gap-3 text-xs">
+                    <div className="space-y-1 min-w-0">
+                      <p className="text-[10px] font-semibold text-[#7050D8] uppercase tracking-wider">
+                        Currently Selected APK
+                      </p>
+                      <p className="font-semibold text-[#211B35] break-all">
+                        {apkFile.name}{' '}
+                        <span className="font-mono-num font-normal text-[#77718B]">
+                          ({formatBytes(apkFile.size)})
+                        </span>
+                      </p>
+                      <p className="text-[11px] font-mono-num text-[#77718B] break-all">
+                        Client SHA-256:{' '}
+                        <span className="text-[#211B35]">
+                          {clientHashing
+                            ? 'Computing…'
+                            : clientSha256 || 'Unavailable in this browser context'}
+                        </span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={validating || uploading}
+                      onClick={handleResetApkSelection}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#7050D8]/20 text-[#211B35] text-[11px] font-semibold cursor-pointer hover:bg-[#F3EEFF] disabled:opacity-50 shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Reset / Choose Another APK
+                    </button>
+                  </div>
+                )}
                 <textarea
                   rows={3}
                   required
@@ -738,7 +1135,12 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={uploading || validating || !apkFile}
+                      disabled={uploading || validating || !apkFile || Boolean(validationReport && !validationReport.valid)}
+                      title={
+                        validationReport && !validationReport.valid
+                          ? 'Replace the rejected APK before uploading.'
+                          : undefined
+                      }
                       className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl cta-violet text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
                     >
                       {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
@@ -746,6 +1148,20 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {requestFailure && (
+                  <div className="rounded-2xl border border-[#FDE68A] bg-[#FEF3C7] p-4 flex items-start gap-2.5 text-xs text-[#92400E]">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309]" />
+                    <div className="space-y-0.5">
+                      <p className="font-bold">
+                        {requestFailure.kind === 'network'
+                          ? 'Network / Request Failure (Not an APK Validation Result)'
+                          : 'Server Error (Validation Incomplete)'}
+                      </p>
+                      <p>{requestFailure.message}</p>
+                    </div>
+                  </div>
+                )}
 
                 {validationReport && (
                   <div
@@ -755,18 +1171,29 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                         : 'bg-[#FEF2F2] border-[#FECACA]'
                     }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p
-                        className={`font-bold ${
-                          validationReport.valid ? 'text-[#15803D]' : 'text-[#B91C1C]'
-                        }`}
-                      >
-                        {validationReport.valid
-                          ? 'APK Inspection Passed — Eligible to Upload & Stage'
-                          : 'APK Validation Failed — Upload Blocked'}
-                      </p>
-                      <span className="text-[11px] font-mono-num text-[#77718B]">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <p className="text-[10px] font-semibold uppercase tracking-wider text-[#77718B]">
+                          Latest Validation Result
+                          {validationReport.fileName ? ` · ${validationReport.fileName}` : ''}
+                        </p>
+                        <p
+                          className={`font-bold ${
+                            validationReport.valid ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                          }`}
+                        >
+                          {validationReport.valid
+                            ? 'APK Validation Passed — Eligible to Upload & Stage'
+                            : validationReport.historyCheckStatus === 'unavailable'
+                            ? 'Validation Blocked — Release History Unavailable'
+                            : 'APK Validation Failed — Upload Blocked'}
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-mono-num text-[#77718B] text-right">
                         {formatBytes(validationReport.fileSizeBytes)} · scheme {validationReport.signing.signingScheme}
+                        {validationReport.validatedAt
+                          ? ` · ${new Date(validationReport.validatedAt).toLocaleTimeString()}`
+                          : ''}
                       </span>
                     </div>
 
@@ -803,17 +1230,27 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
                         <p className="text-[10px] font-semibold text-[#77718B] uppercase tracking-wider">Signing Cert</p>
                         <p
                           className={`mt-0.5 font-semibold ${
-                            validationReport.signing.isDebugSigned
-                              ? 'text-[#B45309]'
-                              : validationReport.signing.certSha256
-                              ? 'text-[#15803D]'
-                              : 'text-[#B91C1C]'
+                            validationReport.signing.isDebugSigned ||
+                            validationReport.signing.certExpired ||
+                            validationReport.signing.certNotYetValid ||
+                            validationReport.signing.signatureBlockMalformed ||
+                            !validationReport.signing.certSha256
+                              ? 'text-[#B91C1C]'
+                              : 'text-[#15803D]'
                           }`}
                         >
                           {validationReport.signing.isDebugSigned
-                            ? 'Debug certificate'
+                            ? 'Debug certificate (blocked)'
+                            : validationReport.signing.signatureBlockMalformed
+                            ? 'Malformed signature block'
+                            : validationReport.signing.certExpired
+                            ? 'Certificate expired (blocked)'
+                            : validationReport.signing.certNotYetValid
+                            ? 'Certificate not yet valid'
                             : validationReport.signing.certSha256
                             ? 'Release cert detected'
+                            : validationReport.signing.signingScheme === 'v1'
+                            ? 'Legacy v1 only (unverified)'
                             : 'No cert found'}
                         </p>
                         {validationReport.signing.certSha256 && (
@@ -856,114 +1293,263 @@ export const AdminPlatformSection: React.FC<AdminPlatformSectionProps> = ({
 
           <div className="rounded-3xl bg-white border border-[#7050D8]/12 overflow-hidden">
             <div className="px-6 py-4 border-b border-[#7050D8]/10 flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#211B35]">Release History</h3>
+              <div>
+                <h3 className="font-display text-base font-bold text-[#211B35]">
+                  Release History (Historical Records)
+                </h3>
+                <p className="text-[11px] text-[#77718B]">
+                  Previously uploaded or published builds — separate from the currently selected APK above.
+                </p>
+              </div>
               <span className="text-xs text-[#77718B] font-mono-num">{releases.length} build(s)</span>
             </div>
+            <input
+              ref={restoreFileInputRef}
+              type="file"
+              accept=".apk,application/vnd.android.package-archive"
+              className="hidden"
+              onChange={(e) => void handleRestoreFileSelected(e.target.files?.[0] || null)}
+            />
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-[#FAF9FD] text-[#77718B] font-semibold">
                   <tr>
-                    <th className="py-3 px-4">Version</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4">Size</th>
-                    <th className="py-3 px-4">SHA-256</th>
+                    <th className="py-3 px-4">Release &amp; Version</th>
+                    <th className="py-3 px-4">APK File &amp; Storage</th>
+                    <th className="py-3 px-4">Publication</th>
+                    <th className="py-3 px-4">Binary &amp; SHA-256</th>
                     <th className="py-3 px-4">Downloads</th>
                     <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#7050D8]/10">
-                  {releases.map((rel) => (
-                    <tr key={rel.id}>
-                      <td className="py-3 px-4">
-                        <p className="font-bold text-[#211B35] font-mono-num">
-                          v{rel.versionName} ({rel.versionCode})
-                        </p>
-                        <p className="text-[11px] text-[#77718B]">
-                          Min code {rel.minSupportedVersionCode} {rel.isMandatory ? '· Mandatory' : '· Optional'}
-                        </p>
-                      </td>
-                      <td className="py-3 px-4">
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-semibold capitalize ${
-                            rel.status === 'published'
-                              ? 'bg-[#DCFCE7] text-[#15803D]'
-                              : rel.status === 'approved'
-                              ? 'bg-[#F3EEFF] text-[#7050D8]'
-                              : rel.status === 'rolled_back'
-                              ? 'bg-[#FEF2F2] text-[#B91C1C]'
-                              : 'bg-[#FAF9FD] text-[#77718B]'
-                          }`}
-                        >
-                          {rel.status.replace('_', ' ')}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 font-mono-num text-[#77718B]">
-                        <p>{formatBytes(rel.fileSizeBytes)}</p>
-                        {rel.binaryPresent === false && (
-                          <p className="text-[10px] font-sans font-semibold text-[#B91C1C]">
-                            APK file missing on disk
+                  {releases.map((rel) => {
+                    const integrity = rel.integrityStatus || (rel.binaryPresent === false ? 'missing' : 'available');
+                    const isRowVerifying = verifyingStorage || verifyingId === rel.id;
+                    const isExpandedSha = expandedShaIds.has(rel.id);
+                    const isRestoredVerified =
+                      integrity === 'available' && Boolean(rel.sha256Verified) && restoredVerifiedIds.has(rel.id);
+                    const statusLabel = isRowVerifying
+                      ? 'Verification Pending'
+                      : integrity === 'integrity_failure'
+                      ? 'Verification Failed'
+                      : integrity === 'missing'
+                      ? 'Missing Binary'
+                      : integrity === 'error'
+                      ? 'Verification Pending'
+                      : isRestoredVerified
+                      ? 'Restored and Verified'
+                      : rel.sha256Verified
+                      ? 'Restored and Verified'
+                      : 'Verification Pending';
+                    const statusClasses = isRowVerifying
+                      ? 'bg-[#F3EEFF] text-[#7050D8]'
+                      : integrity === 'integrity_failure' || integrity === 'missing'
+                      ? 'bg-[#FEF2F2] text-[#B91C1C]'
+                      : integrity === 'error' || !rel.sha256Verified
+                      ? 'bg-[#FEF3C7] text-[#92400E]'
+                      : 'bg-[#DCFCE7] text-[#15803D]';
+                    const uploadedDate =
+                      typeof rel.createdAt === 'string' && !Number.isNaN(Date.parse(rel.createdAt))
+                        ? new Date(rel.createdAt).toLocaleString()
+                        : '—';
+                    return (
+                      <tr key={rel.id}>
+                        <td className="py-3 px-4">
+                          <p className="font-bold text-[#211B35] font-mono-num">
+                            v{rel.versionName} ({rel.versionCode})
                           </p>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 font-mono-num text-[10px] text-[#77718B]" title={rel.sha256}>
-                        {rel.sha256.slice(0, 14)}…
-                      </td>
-                      <td className="py-3 px-4 font-mono-num text-[#211B35]">{rel.downloadCount || 0}</td>
-                      <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewRelease(rel)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF9FD] border border-[#7050D8]/15 text-[#211B35] font-semibold cursor-pointer hover:bg-[#F3EEFF]"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          Preview
-                        </button>
-                        {isSuperAdmin && (
+                          <p className="text-[10px] font-mono-num text-[#77718B]">{rel.id}</p>
+                          <p className="text-[10px] text-[#77718B]">
+                            Uploaded {uploadedDate} · Min {rel.minSupportedVersionCode}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <p className="font-mono-num text-[#211B35] text-[11px]">{rel.fileName}</p>
+                          <p className="text-[10px] text-[#77718B] font-mono-num">
+                            {formatBytes(rel.fileSizeBytes)} ({rel.fileSizeBytes.toLocaleString()} bytes)
+                          </p>
+                          <p className="text-[10px] text-[#77718B]">
+                            Storage:{' '}
+                            <span className="font-semibold text-[#211B35]">
+                              {rel.storageProvider ? rel.storageProvider.replace(/_/g, ' ') : 'unconfigured'}
+                            </span>
+                            {typeof rel.durableAcrossRestarts === 'boolean' && (
+                              <span
+                                className={
+                                  rel.durableAcrossRestarts ? ' text-[#15803D]' : ' text-[#B45309] font-semibold'
+                                }
+                              >
+                                {' '}
+                                ({rel.durableAcrossRestarts ? 'durable' : 'ephemeral'})
+                              </span>
+                            )}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-semibold capitalize ${
+                              rel.status === 'published'
+                                ? 'bg-[#DCFCE7] text-[#15803D]'
+                                : rel.status === 'approved'
+                                ? 'bg-[#F3EEFF] text-[#7050D8]'
+                                : rel.status === 'rolled_back'
+                                ? 'bg-[#FEF2F2] text-[#B91C1C]'
+                                : 'bg-[#FAF9FD] text-[#77718B]'
+                            }`}
+                          >
+                            {rel.status.replace('_', ' ')}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 max-w-[260px]">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase ${statusClasses}`}
+                          >
+                            {statusLabel}
+                          </span>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-mono-num text-[#77718B]">
+                            <span className={isExpandedSha ? 'break-all text-[#211B35]' : ''}>
+                              {isExpandedSha ? rel.sha256 : `${rel.sha256.slice(0, 14)}…`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => toggleExpandSha(rel.id)}
+                              className="font-sans font-semibold text-[#7050D8] hover:underline cursor-pointer"
+                            >
+                              {isExpandedSha ? 'Hide' : 'Full'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySha(rel.id, rel.sha256)}
+                              aria-label={`Copy SHA-256 for ${rel.id}`}
+                              className="inline-flex items-center gap-0.5 font-sans font-semibold text-[#7050D8] hover:underline cursor-pointer"
+                            >
+                              <Copy className="w-2.5 h-2.5" />
+                              {copiedShaId === rel.id ? 'Copied' : 'Copy'}
+                            </button>
+                          </div>
+                          {integrity === 'integrity_failure' && rel.actualSha256 && (
+                            <p className="text-[10px] font-mono-num text-[#B91C1C] mt-0.5 break-all">
+                              Actual: {isExpandedSha ? rel.actualSha256 : `${rel.actualSha256.slice(0, 14)}…`}
+                            </p>
+                          )}
+                          {integrity === 'missing' && (
+                            <p className="text-[10px] text-[#7F1D1D] mt-0.5 leading-snug">
+                              Recover original APK from authentic backup; checksum unchanged.
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 font-mono-num text-[#211B35]">{rel.downloadCount || 0}</td>
+                        <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                          {isSuperAdmin && (
+                            <button
+                              type="button"
+                              disabled={isRowVerifying}
+                              title="Read stored binary from persistent storage and verify exact SHA-256 and byte size."
+                              onClick={() => void handleVerifySingleRelease(rel)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F3EEFF] border border-[#D9C8FF] text-[#7050D8] font-semibold cursor-pointer hover:bg-[#EAE1FF] disabled:opacity-50"
+                            >
+                              {isRowVerifying ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                              )}
+                              Verify
+                            </button>
+                          )}
+                          {isSuperAdmin && (integrity === 'missing' || integrity === 'integrity_failure') && (
+                            <button
+                              type="button"
+                              disabled={restoringId === rel.id}
+                              title="Upload the exact authentic historical APK matching this record's SHA-256, byte size, and package identity."
+                              onClick={() => handleBeginRestore(rel)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FEF3C7] border border-[#FDE68A] text-[#92400E] font-semibold cursor-pointer hover:bg-[#FDE68A]/70 disabled:opacity-50"
+                            >
+                              {restoringId === rel.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Upload className="w-3.5 h-3.5" />
+                              )}
+                              Restore Exact APK
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => openPolicyEditor(rel)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF9FD] border border-[#7050D8]/15 text-[#7050D8] font-semibold cursor-pointer hover:bg-[#F3EEFF]"
+                            onClick={() => setPreviewRelease(rel)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF9FD] border border-[#7050D8]/15 text-[#211B35] font-semibold cursor-pointer hover:bg-[#F3EEFF]"
                           >
-                            <SlidersHorizontal className="w-3.5 h-3.5" />
-                            Policy
+                            <Eye className="w-3.5 h-3.5" />
+                            Preview
                           </button>
-                        )}
-                        {isSuperAdmin && rel.status === 'pending_approval' && (
-                          <button
-                            type="button"
-                            disabled={actionId === `${rel.id}:approve`}
-                            onClick={() => void handleReleaseAction(rel.id, 'approve')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F3EEFF] text-[#7050D8] font-semibold cursor-pointer disabled:opacity-50"
-                          >
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            Approve
-                          </button>
-                        )}
-                        {isSuperAdmin && (rel.status === 'approved' || rel.status === 'rolled_back') && (
-                          <button
-                            type="button"
-                            disabled={actionId === `${rel.id}:publish`}
-                            onClick={() => void handleReleaseAction(rel.id, 'publish')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg cta-violet text-white font-semibold cursor-pointer disabled:opacity-50"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Publish
-                          </button>
-                        )}
-                        {isSuperAdmin && rel.status === 'published' && (
-                          <button
-                            type="button"
-                            disabled={actionId === `${rel.id}:rollback`}
-                            onClick={() => void handleReleaseAction(rel.id, 'rollback')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FEF2F2] text-[#B91C1C] font-semibold cursor-pointer disabled:opacity-50"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            Rollback
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                          {isSuperAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => openPolicyEditor(rel)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FAF9FD] border border-[#7050D8]/15 text-[#7050D8] font-semibold cursor-pointer hover:bg-[#F3EEFF]"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                              Policy
+                            </button>
+                          )}
+                          {isSuperAdmin && rel.status === 'pending_approval' && (
+                            <button
+                              type="button"
+                              disabled={
+                                actionId === `${rel.id}:approve` ||
+                                integrity !== 'available' ||
+                                rel.signingVerified !== true
+                              }
+                              title={
+                                rel.signingVerified !== true
+                                  ? 'Unverified or debug-signed release cannot be approved.'
+                                  : integrity !== 'available'
+                                  ? 'APK binary is missing or failed integrity verification.'
+                                  : undefined
+                              }
+                              onClick={() => void handleReleaseAction(rel.id, 'approve')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F3EEFF] text-[#7050D8] font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              Approve
+                            </button>
+                          )}
+                          {isSuperAdmin && (rel.status === 'approved' || rel.status === 'rolled_back') && (
+                            <button
+                              type="button"
+                              disabled={
+                                actionId === `${rel.id}:publish` ||
+                                integrity !== 'available' ||
+                                rel.signingVerified !== true
+                              }
+                              title={
+                                rel.signingVerified !== true
+                                  ? 'Unverified or debug-signed release cannot be published.'
+                                  : integrity !== 'available'
+                                  ? 'APK binary is missing or failed integrity verification.'
+                                  : undefined
+                              }
+                              onClick={() => void handleReleaseAction(rel.id, 'publish')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg cta-violet text-white font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Publish
+                            </button>
+                          )}
+                          {isSuperAdmin && rel.status === 'published' && (
+                            <button
+                              type="button"
+                              disabled={actionId === `${rel.id}:rollback`}
+                              onClick={() => void handleReleaseAction(rel.id, 'rollback')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FEF2F2] text-[#B91C1C] font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              Rollback
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {releases.length === 0 && (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-[#77718B]">

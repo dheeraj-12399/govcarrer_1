@@ -7,18 +7,59 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-// Apply google-services plugin when google-services.json is placed in android/app/ and matches in.govcareer.app.
+val expectedPackageId = "in.govcareer.app"
+val expectedFirebaseProjectId = "skillful-braid-cqvh5"
+val officialProductionApiUrl = "https://govcarrer-1.onrender.com/"
+
+val requestedTaskNames = gradle.startParameter.taskNames.map { it.lowercase() }
+val isReleasePackagingTask = requestedTaskNames.any { name ->
+    name.contains("assemblerelease") ||
+        name.contains("bundlerelease") ||
+        name.contains("packagerelease") ||
+        name.contains("signrelease")
+}
+val requireFirebaseConfig = isReleasePackagingTask ||
+    ((project.findProperty("GOVCAREER_REQUIRE_FIREBASE") as? String)?.equals("true", ignoreCase = true) == true)
+
+// Validate & apply google-services plugin when google-services.json is placed in android/app/.
+// Never allow service-account private keys, mismatched package names, or wrong Firebase projects.
 val googleServicesFile = file("google-services.json")
 if (googleServicesFile.exists()) {
     val gsContent = googleServicesFile.readText()
-    if (!gsContent.contains("\"package_name\": \"in.govcareer.app\"") &&
-        !gsContent.contains("\"package_name\":\"in.govcareer.app\"")
+    if (gsContent.contains("\"private_key\"") ||
+        Regex("\"type\"\\s*:\\s*\"service_account\"").containsMatchIn(gsContent)
     ) {
-        logger.warn("WARNING: android/app/google-services.json does not contain package_name 'in.govcareer.app'.")
+        throw GradleException(
+            "SECURITY ERROR: android/app/google-services.json appears to be a Firebase service-account key. " +
+                "Remove it immediately and use only the Android client google-services.json."
+        )
+    }
+    val hasExpectedProject = Regex("\"project_id\"\\s*:\\s*\"${Regex.escape(expectedFirebaseProjectId)}\"")
+        .containsMatchIn(gsContent)
+    if (!hasExpectedProject) {
+        throw GradleException(
+            "Firebase project mismatch: android/app/google-services.json does not target project_id '$expectedFirebaseProjectId'."
+        )
+    }
+    val hasExpectedPackage = Regex("\"package_name\"\\s*:\\s*\"${Regex.escape(expectedPackageId)}\"")
+        .containsMatchIn(gsContent)
+    if (!hasExpectedPackage) {
+        throw GradleException(
+            "Firebase package mismatch: android/app/google-services.json does not contain a client for '$expectedPackageId'."
+        )
     }
     apply(plugin = "com.google.gms.google-services")
+} else if (requireFirebaseConfig) {
+    throw GradleException(
+        "Missing Firebase configuration: android/app/google-services.json is required for production release builds " +
+            "(project '$expectedFirebaseProjectId', package '$expectedPackageId'). " +
+            "Provide it via the GOOGLE_SERVICES_JSON_BASE64 GitHub Secret or place it locally (gitignored)."
+    )
 } else {
-    logger.warn("INFO: Place downloaded google-services.json at android/app/google-services.json (gitignored) to enable Firebase plugin.")
+    logger.warn(
+        "INFO: Place downloaded google-services.json at android/app/google-services.json (gitignored) " +
+            "for Firebase project '$expectedFirebaseProjectId' and package '$expectedPackageId'."
+    )
 }
 
 val keystorePropsFile = rootProject.file("keystore.properties")
@@ -29,11 +70,11 @@ val keystoreProps = Properties().apply {
 }
 
 android {
-    namespace = "in.govcareer.app"
+    namespace = expectedPackageId
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "in.govcareer.app"
+        applicationId = expectedPackageId
         minSdk = 26
         targetSdk = 35
         versionCode = 3
@@ -44,12 +85,27 @@ android {
             useSupportLibrary = true
         }
 
-        // Single source of truth backend URL (override via gradle property GOVCAREER_API_BASE_URL for staging/custom domain)
-        val apiBaseUrl = (project.findProperty("GOVCAREER_API_BASE_URL") as? String)
-            ?: "https://govcareer.onrender.com/"
+        // Single source of truth official GovCareer backend URL (override via -PGOVCAREER_API_BASE_URL for staging/custom domain)
+        val rawApiBaseUrl = ((project.findProperty("GOVCAREER_API_BASE_URL") as? String)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: officialProductionApiUrl)
+        val apiBaseUrl = if (rawApiBaseUrl.endsWith("/")) rawApiBaseUrl else "$rawApiBaseUrl/"
+        val normalizedApiLower = apiBaseUrl.lowercase()
+        if (normalizedApiLower.contains("govcareer.onrender.com")) {
+            throw GradleException(
+                "Obsolete backend URL rejected: '$apiBaseUrl'. " +
+                    "Use the official production backend '$officialProductionApiUrl'."
+            )
+        }
+        if (isReleasePackagingTask && !normalizedApiLower.startsWith("https://")) {
+            throw GradleException(
+                "Production release builds require an HTTPS API_BASE_URL (got '$apiBaseUrl')."
+            )
+        }
         buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
         buildConfigField("String", "FIRESTORE_DATABASE_ID", "\"ai-studio-4a2a3f80-957a-49b4-997d-5639cdc7ff06\"")
-        buildConfigField("String", "FIREBASE_PROJECT_ID", "\"skillful-braid-cqvh5\"")
+        buildConfigField("String", "FIREBASE_PROJECT_ID", "\"$expectedFirebaseProjectId\"")
     }
 
     val releaseStoreFile = System.getenv("GOVCAREER_KEYSTORE_PATH")
@@ -64,15 +120,27 @@ android {
     val releaseKeyPassword = System.getenv("GOVCAREER_KEY_PASSWORD")
         ?.takeIf { it.isNotBlank() }
         ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
-    val hasReleaseSigning = !releaseStoreFile.isNullOrBlank() &&
+    val resolvedKeystoreFile = releaseStoreFile?.let { file(it) }
+    val hasReleaseSigning = resolvedKeystoreFile != null &&
+        resolvedKeystoreFile.exists() &&
+        resolvedKeystoreFile.length() > 0L &&
         !releaseStorePassword.isNullOrBlank() &&
         !releaseKeyAlias.isNullOrBlank() &&
         !releaseKeyPassword.isNullOrBlank()
 
+    if (isReleasePackagingTask && !hasReleaseSigning) {
+        throw GradleException(
+            "Production release signing is mandatory and not configured. " +
+                "Provide GOVCAREER_KEYSTORE_PATH (existing non-empty file), GOVCAREER_KEYSTORE_PASSWORD, " +
+                "GOVCAREER_KEY_ALIAS, and GOVCAREER_KEY_PASSWORD via environment variables or android/keystore.properties. " +
+                "Refusing to fall back to debug signing or emit an unsigned release APK."
+        )
+    }
+
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseStoreFile!!)
+                storeFile = resolvedKeystoreFile
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

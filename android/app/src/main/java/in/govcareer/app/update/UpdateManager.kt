@@ -148,7 +148,8 @@ class UpdateManager(
         }
 
         // Validate basic integrity of response metadata before enforcing any lock
-        val sanePolicy = release.versionCode >= 1 &&
+        val sanePolicy = release.packageName == context.packageName &&
+            release.versionCode >= 1 &&
             release.minSupportedVersionCode >= 1 &&
             release.minSupportedVersionCode <= release.versionCode &&
             release.sha256.length == 64
@@ -200,12 +201,21 @@ class UpdateManager(
             }
 
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            if (release.fileSizeBytes > 0L && dir.usableSpace < release.fileSizeBytes + (10L * 1024L * 1024L)) {
+                error("Insufficient storage space to download this update.")
+            }
             val safeName = "GovCareer-v${release.versionName.replace(Regex("[^0-9A-Za-z._-]"), "")}-${release.versionCode}.apk"
             val temp = File(dir, "$safeName.part")
             val target = File(dir, safeName)
             if (temp.exists()) temp.delete()
 
             val body = ApiClient.api.downloadFile(fullUrl)
+            val contentType = body.contentType()?.toString()?.lowercase() ?: ""
+            if (contentType.contains("text/html") || contentType.contains("application/json")) {
+                body.close()
+                error("Server did not return a valid APK binary. Please try again later.")
+            }
+
             val total = if (release.fileSizeBytes > 0) release.fileSizeBytes else body.contentLength()
             val digest = MessageDigest.getInstance("SHA-256")
             var written = 0L
@@ -241,15 +251,21 @@ class UpdateManager(
                 error("Downloaded APK SHA-256 verification failed. Installation blocked for safety.")
             }
 
-            // Independently inspect downloaded APK archive before launching installer
+            // Independently inspect downloaded APK archive & signing certificate before launching installer
+            val sigFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
             val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageArchiveInfo(
                     temp.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0)
+                    PackageManager.PackageInfoFlags.of(sigFlags.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                context.packageManager.getPackageArchiveInfo(temp.absolutePath, 0)
+                context.packageManager.getPackageArchiveInfo(temp.absolutePath, sigFlags)
             }
             if (archiveInfo == null) {
                 temp.delete()
@@ -270,6 +286,19 @@ class UpdateManager(
                 error("Refusing to install an older version (downgrade protection).")
             }
 
+            // Verify signing certificate continuity against installed app (and published metadata when provided)
+            val archiveCerts = extractCertSha256Set(archiveInfo)
+            val expectedMetaCert = release.signingCertSha256.trim().lowercase().replace(":", "")
+            if (expectedMetaCert.length == 64 && archiveCerts.isNotEmpty() && !archiveCerts.contains(expectedMetaCert)) {
+                temp.delete()
+                error("Downloaded APK signing certificate does not match published release metadata.")
+            }
+            val installedCerts = getInstalledSigningCertSha256Set()
+            if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() && installedCerts.intersect(archiveCerts).isEmpty()) {
+                temp.delete()
+                error("Downloaded APK is signed with a different certificate than the installed app. Update blocked.")
+            }
+
             if (target.exists()) target.delete()
             if (!temp.renameTo(target)) {
                 temp.copyTo(target, overwrite = true)
@@ -277,6 +306,44 @@ class UpdateManager(
             }
             target
         }
+    }
+
+    private fun extractCertSha256Set(pkgInfo: android.content.pm.PackageInfo): Set<String> {
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        } ?: return emptySet()
+        return sigs.mapNotNull { sig ->
+            runCatching {
+                MessageDigest.getInstance("SHA-256")
+                    .digest(sig.toByteArray())
+                    .joinToString("") { "%02x".format(it) }
+                    .lowercase()
+            }.getOrNull()
+        }.toSet()
+    }
+
+    private fun getInstalledSigningCertSha256Set(): Set<String> {
+        return runCatching {
+            val sigFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(sigFlags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, sigFlags)
+            }
+            extractCertSha256Set(info)
+        }.getOrDefault(emptySet())
     }
 
     /**

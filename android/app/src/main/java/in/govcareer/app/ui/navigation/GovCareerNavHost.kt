@@ -169,6 +169,16 @@ fun GovCareerNavHost(
             applications = emptyList()
             return
         }
+        val status = userSyncRepo.loadAccountStatus(uid)
+        if (status == "suspended") {
+            authRepo.signOut()
+            currentUid = null
+            profile = UserProfile()
+            savedJobs = emptyList()
+            applications = emptyList()
+            snackbarHostState.showSnackbar("Your account has been suspended. Contact support for help.")
+            return
+        }
         profile = userSyncRepo.loadProfile(uid) ?: UserProfile(
             uid = uid,
             email = authRepo.currentUser?.email ?: "",
@@ -478,7 +488,10 @@ fun GovCareerNavHost(
                         lastSyncedAt = lastSyncedAt,
                         onSaveProfile = { updated ->
                             scope.launch {
-                                userSyncRepo.saveProfile(updated)
+                                userSyncRepo.saveProfile(
+                                    updated,
+                                    emailVerified = authRepo.currentUser?.isEmailVerified == true
+                                )
                                     .onSuccess {
                                         profile = updated
                                         snackbarHostState.showSnackbar("Profile synced across devices")

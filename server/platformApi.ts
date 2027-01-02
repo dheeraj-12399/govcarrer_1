@@ -1,9 +1,7 @@
 import crypto from 'crypto';
 import express from 'express';
-import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
-import { fileURLToPath } from 'url';
 import type {
   AndroidAppRelease,
   NotificationCampaign,
@@ -14,6 +12,7 @@ import type {
   WebsiteAnnouncement,
 } from '../src/types/govcareer.ts';
 import {
+  buildFirestoreRunQueryRequest,
   checkRateLimit,
   getFirestoreDocRest,
   type VerifiedAdminContext,
@@ -21,32 +20,16 @@ import {
 import { isSafePublicUrl } from './upstreamSync.ts';
 import { dispatchFcmTopicMessage, getFcmStatus } from './fcmService.ts';
 import { inspectApkBuffer, type ApkInspectionResult } from './apkInspector.ts';
+import {
+  createApkIntegrityVerifier,
+  createDefaultApkStorage,
+  sanitizeApkObjectKey,
+  type ApkBinaryVerificationResult,
+  type ApkStorageAdapter,
+  type ApkStorageStatus,
+} from './apkStorage.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const APK_STORAGE_DIR = process.env.APK_STORAGE_DIR
-  ? path.resolve(process.env.APK_STORAGE_DIR)
-  : path.resolve(__dirname, '..', 'data', 'apks');
-const APK_STORAGE_FROM_ENV = Boolean(process.env.APK_STORAGE_DIR && process.env.APK_STORAGE_DIR.trim());
-const GCS_BUCKET_CONFIGURED = Boolean(
-  (process.env.GCS_BUCKET && process.env.GCS_BUCKET.trim()) ||
-  (process.env.APK_GCS_BUCKET && process.env.APK_GCS_BUCKET.trim())
-);
 const WEBSITE_VERSION = '2.4.0';
-
-function ensureApkDir(): void {
-  if (!fs.existsSync(APK_STORAGE_DIR)) {
-    fs.mkdirSync(APK_STORAGE_DIR, { recursive: true });
-  }
-}
-
-function resolveSafeApkPath(fileName: string): string | null {
-  const safeBase = path.basename(fileName).replace(/[^a-zA-Z0-9._-]/g, '');
-  if (!safeBase || !safeBase.toLowerCase().endsWith('.apk')) return null;
-  const resolved = path.resolve(APK_STORAGE_DIR, safeBase);
-  if (!resolved.startsWith(APK_STORAGE_DIR + path.sep)) return null;
-  return resolved;
-}
 
 export function isValidApkArchive(buf: Buffer): { valid: boolean; reason?: string } {
   // Minimum realistic APK size and ZIP local file header magic (PK\x03\x04)
@@ -125,15 +108,6 @@ export function isValidApkArchive(buf: Buffer): { valid: boolean; reason?: strin
   return { valid: true };
 }
 
-function computeFileSha256(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', (err) => reject(err));
-    stream.on('end', () => resolve(hash.digest('hex')));
-  });
-}
 
 function parseSingleByteRange(
   rangeHeader: string | undefined,
@@ -316,6 +290,44 @@ class FirestoreRestError extends Error {
   }
 }
 
+function sanitizeDisplayFileName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const base = path.basename(raw.trim()).replace(/[\x00-\x1f\x7f]/g, '');
+  if (!base) return null;
+  return base.slice(0, 120);
+}
+
+let releaseMutationQueue: Promise<void> = Promise.resolve();
+async function withReleaseMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+  let releaseNext!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseNext = resolve;
+  });
+  const prev = releaseMutationQueue;
+  releaseMutationQueue = prev.then(() => gate);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    releaseNext();
+  }
+}
+
+function extractRestErrorSnippet(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as
+      | { error?: { status?: string; message?: string } }
+      | Array<{ error?: { status?: string; message?: string } }>;
+    const errObj = Array.isArray(parsed) ? parsed.find((x) => x?.error)?.error : parsed?.error;
+    if (errObj?.status || errObj?.message) {
+      return [errObj.status, errObj.message].filter(Boolean).join(': ').slice(0, 180);
+    }
+  } catch {
+    // Non-JSON body
+  }
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
 async function listAdminCollectionStrict(
   projectId: string,
   databaseId: string,
@@ -324,31 +336,48 @@ async function listAdminCollectionStrict(
   maxDocs = 500
 ): Promise<Record<string, unknown>[]> {
   const items: Record<string, unknown>[] = [];
-  let pageToken = '';
-  const base = `${fsBase(projectId, databaseId)}/${collectionPath.replace(/^\/+/, '')}`;
+  let lastDocumentName: string | undefined;
+
   while (items.length < maxDocs) {
-    const pageSize = Math.min(200, maxDocs - items.length);
-    const url = `${base}?pageSize=${pageSize}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    const pageSize = Math.min(300, maxDocs - items.length);
+    const { url, body } = buildFirestoreRunQueryRequest(
+      projectId,
+      databaseId,
+      collectionPath,
+      pageSize,
+      lastDocumentName
+    );
     const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
     });
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
-      const cleanSnippet = txt.replace(/\s+/g, ' ').slice(0, 180);
+      const cleanSnippet = extractRestErrorSnippet(txt);
       throw new FirestoreRestError(
-        `Firestore list failed for ${collectionPath} (HTTP ${res.status}): ${cleanSnippet}`,
+        `Firestore query failed for ${collectionPath} (HTTP ${res.status})${cleanSnippet ? `: ${cleanSnippet}` : ''}`,
         res.status
       );
     }
-    const data = (await res.json()) as {
-      documents?: Array<{ name: string; fields?: Record<string, FirestoreValue> }>;
-      nextPageToken?: string;
-    };
-    for (const doc of data.documents || []) {
-      items.push(decDoc(doc));
+    const rows = (await res.json()) as Array<{
+      document?: { name: string; fields?: Record<string, FirestoreValue> };
+      readTime?: string;
+    }>;
+    const batchDocs: Array<{ name: string; fields?: Record<string, FirestoreValue> }> = [];
+    for (const row of rows) {
+      if (row.document) {
+        batchDocs.push(row.document);
+        items.push(decDoc(row.document));
+      }
     }
-    if (!data.nextPageToken) break;
-    pageToken = data.nextPageToken;
+    if (batchDocs.length < pageSize) break;
+    const nextCursor = batchDocs[batchDocs.length - 1]?.name;
+    if (!nextCursor || nextCursor === lastDocumentName) break;
+    lastDocumentName = nextCursor;
   }
   return items;
 }
@@ -366,11 +395,12 @@ function buildReleaseDiagnostics(params: {
   databaseConnection: ReleaseDiagnostics['databaseConnection'];
   collectionAccess: ReleaseDiagnostics['collectionAccess'];
   items: AndroidAppRelease[];
+  storageInfo: ApkStorageStatus;
   lastSuccessfulRefresh: string | null;
   note?: string;
 }): ReleaseDiagnostics {
   const missingBinaryObjects: ReleaseMissingBinaryItem[] = params.items
-    .filter((r) => r.binaryPresent === false)
+    .filter((r) => r.integrityStatus === 'missing' || r.integrityStatus === 'integrity_failure' || r.binaryPresent === false)
     .map((r) => ({
       id: r.id,
       versionName: r.versionName,
@@ -378,22 +408,26 @@ function buildReleaseDiagnostics(params: {
       fileName: r.fileName,
       sha256: r.sha256,
       status: r.status,
+      integrityStatus: r.integrityStatus || (r.binaryPresent === false ? 'missing' : 'available'),
+      actualSha256: r.actualSha256 ?? null,
+      reason: r.integrityNote,
     }));
-  const publishedMissing = missingBinaryObjects.filter((m) => m.status === 'published');
+  const publishedIssues = missingBinaryObjects.filter((m) => m.status === 'published');
+  const integrityFailureCount = params.items.filter((r) => r.integrityStatus === 'integrity_failure').length;
   const duplicatePublishedCount = params.items.filter((r) => r.status === 'published').length;
-  const storageDirExists = fs.existsSync(APK_STORAGE_DIR);
-  const storageMode: ReleaseDiagnostics['storageMode'] = GCS_BUCKET_CONFIGURED
-    ? 'gcs_bucket'
-    : APK_STORAGE_FROM_ENV
-    ? 'persistent_env_dir'
-    : 'local_default';
+  const { storageInfo } = params;
+
   const storageStatus: ReleaseDiagnostics['storageStatus'] =
-    publishedMissing.length > 0
+    integrityFailureCount > 0
+      ? 'integrity_failure'
+      : publishedIssues.length > 0
       ? 'missing_objects'
-      : GCS_BUCKET_CONFIGURED
-      ? 'gcs_configured'
-      : APK_STORAGE_FROM_ENV && storageDirExists
+      : storageInfo.provider === 's3_compatible' || storageInfo.provider === 'github_releases'
+      ? 'durable_storage_ready'
+      : storageInfo.provider === 'persistent_env_dir' && storageInfo.directoryReady
       ? 'persistent_dir_ready'
+      : storageInfo.gcsBucketConfigured
+      ? 'gcs_configured'
       : 'local_ephemeral_only';
 
   let recoveryStatus = '';
@@ -408,12 +442,18 @@ function buildReleaseDiagnostics(params: {
     } else if (params.collectionAccess === 'fallback_filtered_status') {
       parts.push('Loaded via status-filtered authenticated queries after HTTP 403 on unfiltered list.');
     }
-    if (publishedMissing.length > 0) {
-      const uniqueFiles = Array.from(new Set(publishedMissing.map((m) => m.fileName))).join(', ');
-      parts.push(`Missing APK binary on server storage: ${uniqueFiles}.`);
+    if (integrityFailureCount > 0) {
+      parts.push(`${integrityFailureCount} APK binary object(s) failed SHA-256 or byte-size verification.`);
+    }
+    if (publishedIssues.length > 0) {
+      const uniqueFiles = Array.from(new Set(publishedIssues.map((m) => m.fileName))).join(', ');
+      parts.push(`Missing or unverified APK binary on ${storageInfo.label}: ${uniqueFiles}.`);
     }
     if (duplicatePublishedCount > 1) {
       parts.push(`${duplicatePublishedCount} historical records currently carry status "published" (kept intact; highest verified build selected).`);
+    }
+    if (!storageInfo.durableAcrossRestarts) {
+      parts.push(`Warning: active storage (${storageInfo.label}) is ephemeral across restarts/redeploys.`);
     }
     recoveryStatus = parts.join(' ');
   }
@@ -428,30 +468,20 @@ function buildReleaseDiagnostics(params: {
     databaseConnection: params.databaseConnection,
     collectionAccess: params.collectionAccess,
     storageStatus,
-    storageMode,
-    storageDirectoryConfigured: storageDirExists,
-    gcsBucketConfigured: GCS_BUCKET_CONFIGURED,
+    storageMode: storageInfo.storageMode,
+    storageProvider: storageInfo.provider,
+    durableAcrossRestarts: storageInfo.durableAcrossRestarts,
+    storageDirectoryConfigured: storageInfo.directoryReady,
+    gcsBucketConfigured: storageInfo.gcsBucketConfigured,
+    storageNote: storageInfo.note,
+    integrityFailureCount,
     lastSuccessfulRefresh: params.lastSuccessfulRefresh,
     totalRecoveredRecords: params.items.length,
     duplicatePublishedCount,
     missingBinaryObjects,
     recoveryStatus,
-    note: params.note,
+    note: params.note || (!storageInfo.durableAcrossRestarts ? storageInfo.note : undefined),
   };
-}
-
-function inspectApkBinary(fileName: string): { present: boolean; sizeBytes: number | null; safePath: string | null } {
-  const safePath = resolveSafeApkPath(fileName);
-  if (!safePath) return { present: false, sizeBytes: null, safePath: null };
-  try {
-    const stat = fs.statSync(safePath);
-    if (stat.isFile() && stat.size > 0) {
-      return { present: true, sizeBytes: stat.size, safePath };
-    }
-  } catch {
-    // Missing or unreadable binary
-  }
-  return { present: false, sizeBytes: null, safePath };
 }
 
 async function commitWrites(
@@ -562,7 +592,13 @@ async function refreshPublicCaches(projectId: string, databaseId: string, force 
 }
 
 function getLatestPublishedRelease(): AndroidAppRelease | null {
-  const published = Array.from(releaseCache.values()).filter((r) => r.status === 'published');
+  const expectedPkg = (process.env.EXPECTED_ANDROID_PACKAGE_ID || 'in.govcareer.app').trim();
+  const published = Array.from(releaseCache.values()).filter(
+    (r) =>
+      r.status === 'published' &&
+      r.signingVerified === true &&
+      (!expectedPkg || r.packageName === expectedPkg)
+  );
   if (published.length === 0) return null;
   // Deterministic selection: highest versionCode -> signingVerified -> newest publishedAt -> newest createdAt
   published.sort((a, b) => {
@@ -628,11 +664,29 @@ export interface PlatformApiOptions {
   getSyncStatus: () => UpstreamSyncStatus;
   requireAdmin: express.RequestHandler;
   verifyUserToken: (token: string) => Promise<{ uid: string; email: string; emailVerified: boolean } | null>;
+  storage?: ApkStorageAdapter;
 }
 
 export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOptions): void {
   const { projectId, databaseId, getSyncStatus, requireAdmin, verifyUserToken } = opts;
-  ensureApkDir();
+  const storage = opts.storage || createDefaultApkStorage();
+  const verifier = createApkIntegrityVerifier(storage);
+
+  const applyVerificationToRelease = (
+    rel: AndroidAppRelease,
+    v: ApkBinaryVerificationResult
+  ): AndroidAppRelease => ({
+    ...rel,
+    binaryPresent: v.integrityStatus === 'available',
+    integrityStatus: v.integrityStatus,
+    sha256Verified: v.sha256Verified,
+    storageProvider: v.storageProvider,
+    durableAcrossRestarts: v.durableAcrossRestarts,
+    storageVerifiedAt: v.checkedAt,
+    actualSha256: v.actualSha256,
+    storedFileSizeBytes: v.storedFileSizeBytes,
+    integrityNote: v.reason,
+  });
 
   // =========================================================================
   // 1. Unified Sync Manifest & Versioning (Website ↔ Native Android)
@@ -643,6 +697,25 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     const latest = getLatestPublishedRelease();
     const contentSeed = `${sync.istToday}|${sync.activeCount}|${sync.archivedCount}|${sync.examsSynced}|${sync.sourcesSynced}|${sync.lastSuccessAt || ''}|${cachedAnnouncements.length}`;
     const contentVersion = `c-${crypto.createHash('sha256').update(contentSeed).digest('hex').slice(0, 12)}`;
+
+    let latestReleaseManifest: SyncManifest['latestAndroidRelease'] = null;
+    if (latest) {
+      const check = await verifier.verifyBinary(latest.fileName, latest.sha256, latest.fileSizeBytes);
+      if (check.integrityStatus === 'available') {
+        latestReleaseManifest = {
+          versionName: latest.versionName,
+          versionCode: latest.versionCode,
+          minSupportedVersionCode: latest.minSupportedVersionCode,
+          isMandatory: Boolean(latest.isMandatory),
+          downloadUrl: `/api/app/download/latest`,
+          sha256: latest.sha256,
+          fileSizeBytes: check.storedFileSizeBytes ?? latest.fileSizeBytes,
+          supportedAndroid: latest.supportedAndroid || 'Android 8.0+ (API 26+)',
+          releaseNotes: latest.releaseNotes,
+          publishedAt: latest.publishedAt || null,
+        };
+      }
+    }
 
     const manifest: SyncManifest = {
       websiteVersion: WEBSITE_VERSION,
@@ -655,23 +728,7 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       examsCount: sync.examsSynced,
       sourcesCount: sync.sourcesSynced,
       announcementsCount: cachedAnnouncements.length,
-      latestAndroidRelease: (() => {
-        if (!latest) return null;
-        const bin = inspectApkBinary(latest.fileName);
-        if (!bin.present) return null;
-        return {
-          versionName: latest.versionName,
-          versionCode: latest.versionCode,
-          minSupportedVersionCode: latest.minSupportedVersionCode,
-          isMandatory: Boolean(latest.isMandatory),
-          downloadUrl: `/api/app/download/latest`,
-          sha256: latest.sha256,
-          fileSizeBytes: bin.sizeBytes ?? latest.fileSizeBytes,
-          supportedAndroid: latest.supportedAndroid || 'Android 8.0+ (API 26+)',
-          releaseNotes: latest.releaseNotes,
-          publishedAt: latest.publishedAt || null,
-        };
-      })(),
+      latestAndroidRelease: latestReleaseManifest,
     };
     res.json(manifest);
   });
@@ -693,9 +750,9 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       });
       return;
     }
-    const bin = inspectApkBinary(latest.fileName);
-    const binaryPresent = bin.present;
-    const authoritativeSize = bin.sizeBytes ?? latest.fileSizeBytes;
+    const check = await verifier.verifyBinary(latest.fileName, latest.sha256, latest.fileSizeBytes);
+    const binaryPresent = check.integrityStatus === 'available';
+    const authoritativeSize = check.storedFileSizeBytes ?? latest.fileSizeBytes;
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       available: binaryPresent,
@@ -732,7 +789,7 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
   app.get('/api/app/releases/latest', handlePublicLatestVersion);
 
   const resolveDownloadableApk = async (): Promise<
-    | { ok: true; latest: AndroidAppRelease; safePath: string; fileSize: number; downloadFilename: string }
+    | { ok: true; latest: AndroidAppRelease; objectKey: string; fileSize: number; downloadFilename: string }
     | { ok: false; status: number; error: string }
   > => {
     await refreshPublicCaches(projectId, databaseId);
@@ -740,26 +797,28 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     if (!latest) {
       return { ok: false, status: 404, error: 'No approved Android APK release is published yet.' };
     }
-    const safePath = resolveSafeApkPath(latest.fileName);
-    if (!safePath) {
+    const objectKey = sanitizeApkObjectKey(latest.fileName);
+    if (!objectKey) {
       return { ok: false, status: 404, error: 'Approved APK file is unavailable on this server instance.' };
     }
-    try {
-      const stat = fs.statSync(safePath);
-      if (!stat.isFile() || stat.size <= 0) {
-        return { ok: false, status: 404, error: 'Approved APK file is unavailable on this server instance.' };
-      }
-      const cleanVer = latest.versionName.replace(/[^0-9A-Za-z._-]/g, '') || String(latest.versionCode);
-      return {
-        ok: true,
-        latest,
-        safePath,
-        fileSize: stat.size,
-        downloadFilename: `GovCareer-v${cleanVer}.apk`,
-      };
-    } catch {
-      return { ok: false, status: 404, error: 'Approved APK file is unavailable on this server instance.' };
+    const check = await verifier.verifyBinary(objectKey, latest.sha256, latest.fileSizeBytes);
+    if (check.integrityStatus === 'missing') {
+      return { ok: false, status: 404, error: 'Approved APK binary is temporarily unavailable from server storage.' };
     }
+    if (check.integrityStatus === 'integrity_failure') {
+      return { ok: false, status: 503, error: 'Approved APK failed integrity verification and download is blocked for safety.' };
+    }
+    if (check.integrityStatus === 'error' || !check.storedFileSizeBytes) {
+      return { ok: false, status: 503, error: 'Unable to retrieve the approved APK binary from storage right now.' };
+    }
+    const cleanVer = latest.versionName.replace(/[^0-9A-Za-z._-]/g, '') || String(latest.versionCode);
+    return {
+      ok: true,
+      latest,
+      objectKey,
+      fileSize: check.storedFileSizeBytes,
+      downloadFilename: `GovCareer-v${cleanVer}.apk`,
+    };
   };
 
   const applyApkDownloadHeaders = (
@@ -793,8 +852,7 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       res.status(resolved.status).json({ error: resolved.error });
       return;
     }
-    const { latest, safePath, fileSize, downloadFilename } = resolved;
-    applyApkDownloadHeaders(res, latest, downloadFilename);
+    const { latest, objectKey, fileSize, downloadFilename } = resolved;
 
     const parsedRange = parseSingleByteRange(req.headers.range, fileSize);
     if (parsedRange === 'unsatisfiable') {
@@ -803,10 +861,16 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       return;
     }
 
+    let stream: NodeJS.ReadableStream;
+    try {
+      stream = await storage.getObjectStream(objectKey, parsedRange);
+    } catch {
+      res.status(503).json({ error: 'Failed to open APK stream from storage.' });
+      return;
+    }
+
+    applyApkDownloadHeaders(res, latest, downloadFilename);
     const isInitialOrFull = !parsedRange || parsedRange.start === 0;
-    const stream = parsedRange
-      ? fs.createReadStream(safePath, { start: parsedRange.start, end: parsedRange.end })
-      : fs.createReadStream(safePath);
 
     if (parsedRange) {
       const chunkLength = parsedRange.end - parsedRange.start + 1;
@@ -827,7 +891,7 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     });
 
     res.on('close', () => {
-      if (!res.writableEnded) {
+      if (!res.writableEnded && 'destroy' in stream && typeof stream.destroy === 'function') {
         stream.destroy();
       }
     });
@@ -850,22 +914,35 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
   // =========================================================================
   // 3. Super Admin APK Release Management & Diagnostics
   // =========================================================================
-  const enrichAndSortReleases = (rawDocs: Record<string, unknown>[]): AndroidAppRelease[] => {
+  const enrichAndSortReleases = async (
+    rawDocs: Record<string, unknown>[],
+    optsEnrich?: { bypassCache?: boolean }
+  ): Promise<AndroidAppRelease[]> => {
     const byId = new Map<string, AndroidAppRelease>();
-    for (const r of rawDocs) {
-      const rel = r as unknown as AndroidAppRelease;
-      if (!rel.id) continue;
+    const rawReleases = rawDocs
+      .map((r) => r as unknown as AndroidAppRelease)
+      .filter((rel) => Boolean(rel && rel.id));
+
+    const verifications = await Promise.all(
+      rawReleases.map((rel) =>
+        verifier.verifyBinary(rel.fileName, rel.sha256, rel.fileSizeBytes, {
+          bypassCache: optsEnrich?.bypassCache,
+        })
+      )
+    );
+
+    for (let i = 0; i < rawReleases.length; i++) {
+      const rel = rawReleases[i];
       const existing = releaseCache.get(rel.id);
       const mergedDownloadCount = Math.max(existing?.downloadCount || 0, rel.downloadCount || 0);
-      const bin = inspectApkBinary(rel.fileName);
-      const enriched: AndroidAppRelease = {
-        ...rel,
-        downloadCount: mergedDownloadCount,
-        binaryPresent: bin.present,
-      };
+      const enriched = applyVerificationToRelease(
+        { ...rel, downloadCount: mergedDownloadCount },
+        verifications[i]
+      );
       releaseCache.set(rel.id, enriched);
       byId.set(rel.id, enriched);
     }
+
     const items = Array.from(byId.values());
     items.sort((a, b) => {
       const codeDiff = (b.versionCode || 0) - (a.versionCode || 0);
@@ -878,14 +955,17 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
   };
 
   const fetchAdminReleasesWithDiagnostics = async (
-    auth: VerifiedAdminContext
+    auth: VerifiedAdminContext,
+    optsFetch?: { bypassCache?: boolean }
   ): Promise<{ items: AndroidAppRelease[]; diagnostics: ReleaseDiagnostics; httpStatus: number; error?: string }> => {
+    const storageInfo = storage.getStatus();
     if (!auth.isSuperAdmin && auth.role !== 'admin') {
       const diagnostics = buildReleaseDiagnostics({
         auth,
         databaseConnection: 'connected',
         collectionAccess: 'http_403',
         items: [],
+        storageInfo,
         lastSuccessfulRefresh: lastSuccessfulReleaseRefreshAt,
         note: 'Only Super Admin and Operational Admin roles can list all APK releases.',
       });
@@ -901,12 +981,13 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     try {
       const fsReleases = await listAdminCollectionStrict(projectId, databaseId, 'appReleases', auth.token);
       lastSuccessfulReleaseRefreshAt = new Date().toISOString();
-      const items = enrichAndSortReleases(fsReleases);
+      const items = await enrichAndSortReleases(fsReleases, optsFetch);
       const diagnostics = buildReleaseDiagnostics({
         auth,
         databaseConnection: 'connected',
         collectionAccess: 'ok',
         items,
+        storageInfo,
         lastSuccessfulRefresh: lastSuccessfulReleaseRefreshAt,
       });
       return { items, diagnostics, httpStatus: 200 };
@@ -927,12 +1008,13 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
         const recoveredDocs = settled.flatMap((r) => (r.ok ? r.items : []));
         if (anyNonPublishedOk && recoveredDocs.length > 0) {
           lastSuccessfulReleaseRefreshAt = new Date().toISOString();
-          const items = enrichAndSortReleases(recoveredDocs);
+          const items = await enrichAndSortReleases(recoveredDocs, optsFetch);
           const diagnostics = buildReleaseDiagnostics({
             auth,
             databaseConnection: 'connected',
             collectionAccess: 'fallback_filtered_status',
             items,
+            storageInfo,
             lastSuccessfulRefresh: lastSuccessfulReleaseRefreshAt,
             note: 'Unfiltered list returned HTTP 403; records were recovered via status-filtered authenticated queries. Ensure updated firestore.rules are deployed.',
           });
@@ -945,12 +1027,13 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
         }).catch(() => ({ ok: false, items: [] as Record<string, unknown>[], status: 500 }));
         if (pubRes.ok) {
           lastSuccessfulReleaseRefreshAt = new Date().toISOString();
-          const items = enrichAndSortReleases(pubRes.items);
+          const items = await enrichAndSortReleases(pubRes.items, optsFetch);
           const diagnostics = buildReleaseDiagnostics({
             auth,
             databaseConnection: 'permission_denied',
             collectionAccess: 'fallback_published_only',
             items,
+            storageInfo,
             lastSuccessfulRefresh: lastSuccessfulReleaseRefreshAt,
             note: 'Firestore returned HTTP 403 on full appReleases access. Showing published records recovered via read-only status query while pending/archived records remain hidden until rules/token claims match.',
           });
@@ -962,6 +1045,7 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
           databaseConnection: 'permission_denied',
           collectionAccess: 'http_403',
           items: [],
+          storageInfo,
           lastSuccessfulRefresh: lastSuccessfulReleaseRefreshAt,
           note: 'Sign out and sign back in to refresh your verified ID token, and verify firestore.rules are deployed.',
         });
@@ -973,6 +1057,7 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
         databaseConnection: 'error',
         collectionAccess: 'error',
         items: [],
+        storageInfo,
         lastSuccessfulRefresh: lastSuccessfulReleaseRefreshAt,
         note: 'Firestore request failed unexpectedly. Retry shortly.',
       });
@@ -992,11 +1077,14 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       return;
     }
     const missingBinaryCount = result.items.filter((r) => r.status === 'published' && !r.binaryPresent).length;
+    const storageInfo = storage.getStatus();
     res.json({
       items: result.items,
       websiteVersion: WEBSITE_VERSION,
-      storageConfigured: fs.existsSync(APK_STORAGE_DIR),
+      storageConfigured: storageInfo.configured,
       storageMode: result.diagnostics.storageMode,
+      storageProvider: storageInfo.provider,
+      durableAcrossRestarts: storageInfo.durableAcrossRestarts,
       missingBinaryCount,
       diagnostics: result.diagnostics,
     });
@@ -1007,11 +1095,22 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
 
   app.get('/api/admin/releases/diagnostics', requireAdmin, async (req, res) => {
     const auth = getCaller(req);
-    const result = await fetchAdminReleasesWithDiagnostics(auth);
+    const [result, storageHealth] = await Promise.all([
+      fetchAdminReleasesWithDiagnostics(auth),
+      storage.probeHealth
+        ? storage.probeHealth().catch(() => ({
+            provider: storage.provider,
+            reachable: false,
+            checkedAt: new Date().toISOString(),
+            detail: 'Storage health probe failed unexpectedly.',
+          }))
+        : Promise.resolve(null),
+    ]);
     res.setHeader('Cache-Control', 'no-store');
     res.status(result.httpStatus >= 400 ? result.httpStatus : 200).json({
       websiteVersion: WEBSITE_VERSION,
       diagnostics: result.diagnostics,
+      ...(storageHealth ? { storageHealth } : {}),
       ...(result.error ? { error: result.error } : {}),
     });
   });
@@ -1053,42 +1152,100 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
   ): Promise<{
     inspection: ApkInspectionResult;
     blockingErrors: string[];
+    errorCodes: string[];
     warnings: string[];
     existingHighestVersionCode: number;
     existingVerifiedCertSha256: string;
+    historyCheckStatus: 'ok' | 'unavailable';
+    historyHttpStatus: number;
   }> => {
     const inspection = inspectApkBuffer(buf);
     const blockingErrors = [...inspection.errors];
+    const errorCodes = [...inspection.errorCodes];
     const warnings = [...inspection.warnings];
 
+    const addBlocking = (code: string, message: string) => {
+      blockingErrors.push(message);
+      if (!errorCodes.includes(code)) errorCodes.push(code);
+    };
+
+    if (inspection.signing.isDebugSigned) {
+      addBlocking(
+        'DEBUG_CERTIFICATE',
+        'Debug certificate rejected: APK is signed with an Android Debug certificate. Production releases must be signed with your production release keystore.'
+      );
+    } else if (
+      inspection.validArchive &&
+      (inspection.signing.signingScheme === 'v1' || !inspection.signing.certSha256)
+    ) {
+      addBlocking(
+        'UNVERIFIED_SIGNING_CERT',
+        'Unverified signing certificate: production releases require an APK Signature Scheme v2 or v3 certificate that the server can inspect.'
+      );
+    }
+
+    if (inspection.manifest && EXPECTED_PACKAGE_ID && inspection.manifest.packageName !== EXPECTED_PACKAGE_ID) {
+      addBlocking(
+        'PACKAGE_MISMATCH',
+        `Incompatible package ID: APK embeds "${inspection.manifest.packageName}", expected "${EXPECTED_PACKAGE_ID}".`
+      );
+    }
+
     const historyRes = await fetchAdminReleasesWithDiagnostics(auth);
+    const historyAccess = historyRes.diagnostics.collectionAccess;
+    const historyUnavailable =
+      historyRes.httpStatus >= 400 ||
+      historyAccess === 'http_403' ||
+      historyAccess === 'error' ||
+      historyAccess === 'fallback_published_only';
+
+    if (historyUnavailable) {
+      addBlocking(
+        'HISTORY_UNAVAILABLE',
+        historyRes.error ||
+          historyRes.diagnostics.note ||
+          'Unable to verify full release history in Firestore. Validation and upload are blocked until appReleases access succeeds.'
+      );
+      const denied =
+        historyAccess === 'http_403' ||
+        historyAccess === 'fallback_published_only' ||
+        historyRes.diagnostics.databaseConnection === 'permission_denied';
+      return {
+        inspection,
+        blockingErrors,
+        errorCodes,
+        warnings,
+        existingHighestVersionCode: 0,
+        existingVerifiedCertSha256: '',
+        historyCheckStatus: 'unavailable',
+        historyHttpStatus: denied ? 403 : historyRes.httpStatus >= 400 ? historyRes.httpStatus : 503,
+      };
+    }
+
     const history = historyRes.items;
     const highestVersionCode = history.reduce((max, r) => Math.max(max, Number(r.versionCode || 0)), 0);
     const existingVerifiedCert =
       history.find((r) => r.signingVerified && r.signingCertSha256 && r.signingCertSha256 !== r.sha256)?.signingCertSha256 || '';
 
-    if (inspection.manifest && EXPECTED_PACKAGE_ID && inspection.manifest.packageName !== EXPECTED_PACKAGE_ID) {
-      blockingErrors.push(
-        `Incompatible package ID: APK embeds "${inspection.manifest.packageName}", expected "${EXPECTED_PACKAGE_ID}".`
-      );
-    }
-
     const certToCheck = EXPECTED_CERT_SHA256 || existingVerifiedCert.toLowerCase();
     if (certToCheck && inspection.signing.certSha256 && inspection.signing.certSha256.toLowerCase() !== certToCheck) {
-      blockingErrors.push(
+      addBlocking(
+        'CERT_MISMATCH',
         `Signing certificate mismatch: embedded ${inspection.signing.certSha256.slice(0, 12)}… does not match existing release key ${certToCheck.slice(0, 12)}….`
       );
     }
 
     const duplicateSha = history.find((r) => r.sha256 && r.sha256.toLowerCase() === inspection.fileSha256.toLowerCase());
     if (duplicateSha) {
-      blockingErrors.push(
+      addBlocking(
+        'DUPLICATE_APK',
         `Duplicate APK binary: this exact SHA-256 already exists in release ${duplicateSha.id} (v${duplicateSha.versionName}, code ${duplicateSha.versionCode}).`
       );
     }
 
     if (inspection.manifest && inspection.manifest.versionCode <= highestVersionCode) {
-      blockingErrors.push(
+      addBlocking(
+        'NON_MONOTONIC_VERSION',
         `Non-monotonic versionCode: APK embeds versionCode ${inspection.manifest.versionCode}, which must exceed the highest existing versionCode (${highestVersionCode}).`
       );
     }
@@ -1096,11 +1253,35 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     return {
       inspection,
       blockingErrors,
+      errorCodes,
       warnings,
       existingHighestVersionCode: highestVersionCode,
       existingVerifiedCertSha256: existingVerifiedCert,
+      historyCheckStatus: 'ok',
+      historyHttpStatus: 200,
     };
   };
+
+  const buildValidationResponsePayload = (
+    check: Awaited<ReturnType<typeof validateApkAgainstHistory>>,
+    displayFileName: string | null,
+    validatedAt: string
+  ) => ({
+    valid: check.blockingErrors.length === 0,
+    fileName: displayFileName,
+    validatedAt,
+    fileSha256: check.inspection.fileSha256,
+    fileSizeBytes: check.inspection.fileSizeBytes,
+    manifest: check.inspection.manifest,
+    signing: check.inspection.signing,
+    existingHighestVersionCode: check.existingHighestVersionCode,
+    expectedPackageId: EXPECTED_PACKAGE_ID,
+    certPinConfigured: Boolean(EXPECTED_CERT_SHA256 || check.existingVerifiedCertSha256),
+    historyCheckStatus: check.historyCheckStatus,
+    errors: check.blockingErrors,
+    errorCodes: check.errorCodes,
+    warnings: check.warnings,
+  });
 
   app.post(
     '/api/admin/releases/validate',
@@ -1115,21 +1296,20 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
         res.status(403).json({ error: 'Only authorised Super Administrators may validate APK releases.' });
         return;
       }
+      const displayFileName = sanitizeDisplayFileName(req.query.fileName);
+      const validatedAt = new Date().toISOString();
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       const check = await validateApkAgainstHistory(buf, auth);
       res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        valid: check.blockingErrors.length === 0,
-        fileSha256: check.inspection.fileSha256,
-        fileSizeBytes: check.inspection.fileSizeBytes,
-        manifest: check.inspection.manifest,
-        signing: check.inspection.signing,
-        existingHighestVersionCode: check.existingHighestVersionCode,
-        expectedPackageId: EXPECTED_PACKAGE_ID,
-        certPinConfigured: Boolean(EXPECTED_CERT_SHA256 || check.existingVerifiedCertSha256),
-        errors: check.blockingErrors,
-        warnings: check.warnings,
-      });
+      const payload = buildValidationResponsePayload(check, displayFileName, validatedAt);
+      if (check.historyCheckStatus === 'unavailable') {
+        res.status(check.historyHttpStatus === 403 ? 403 : 503).json({
+          error: check.blockingErrors.find((e) => /history|Firestore/i.test(e)) || check.blockingErrors[0] || 'Release history unavailable.',
+          ...payload,
+        });
+        return;
+      }
+      res.json(payload);
     }
   );
 
@@ -1146,10 +1326,15 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
         res.status(403).json({ error: 'Only authorised Super Administrators may upload Android APK releases.' });
         return;
       }
+      const displayFileName = sanitizeDisplayFileName(req.query.fileName);
+      const validatedAt = new Date().toISOString();
       const metaParsed = ReleaseUploadMetaSchema.safeParse(req.query);
       if (!metaParsed.success) {
         res.status(400).json({
           error: `Invalid release metadata: ${metaParsed.error.issues[0]?.message || 'check query parameters'}.`,
+          errorCodes: ['INVALID_METADATA'],
+          fileName: displayFileName,
+          validatedAt,
         });
         return;
       }
@@ -1157,138 +1342,224 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       const archiveCheck = isValidApkArchive(buf);
       if (!archiveCheck.valid) {
+        const msg = `Invalid APK file: ${archiveCheck.reason || 'Uploaded binary must be a valid Android APK archive.'}`;
         res.status(400).json({
-          error: `Invalid APK file: ${archiveCheck.reason || 'Uploaded binary must be a valid Android APK archive.'}`,
+          valid: false,
+          error: msg,
+          errors: [msg],
+          errorCodes: ['INVALID_ARCHIVE'],
+          warnings: [],
+          fileName: displayFileName,
+          validatedAt,
+          fileSha256: crypto.createHash('sha256').update(buf).digest('hex'),
+          fileSizeBytes: buf.byteLength,
+          manifest: null,
+          signing: {
+            signingScheme: 'none',
+            certSha256: '',
+            subject: '',
+            issuer: '',
+            validFrom: null,
+            validTo: null,
+            isDebugSigned: false,
+            cryptographicDigestVerified: false,
+          },
+          existingHighestVersionCode: 0,
+          expectedPackageId: EXPECTED_PACKAGE_ID,
+          certPinConfigured: Boolean(EXPECTED_CERT_SHA256),
+          historyCheckStatus: 'ok',
         });
         return;
       }
 
-      const check = await validateApkAgainstHistory(buf, auth);
-      if (check.blockingErrors.length > 0 || !check.inspection.manifest) {
-        res.status(409).json({
-          error: check.blockingErrors[0] || 'APK failed release validation.',
-          errors: check.blockingErrors,
-          warnings: check.warnings,
-          manifest: check.inspection.manifest,
-          signing: check.inspection.signing,
-        });
-        return;
-      }
-
-      // Always trust embedded AndroidManifest.xml and signing certificate over manually typed form inputs
-      const manifest = check.inspection.manifest;
-      const signing = check.inspection.signing;
-      const sha256 = check.inspection.fileSha256;
-      const authoritativeMinSupported = Math.min(meta.minSupportedVersionCode, manifest.versionCode);
-      const authoritativeAndroidReq = sdkToAndroidLabel(manifest.minSdkVersion, meta.supportedAndroid);
-
-      if (meta.minSupportedVersionCode > manifest.versionCode) {
-        res.status(400).json({
-          error: `minSupportedVersionCode (${meta.minSupportedVersionCode}) cannot exceed embedded APK versionCode (${manifest.versionCode}).`,
-        });
-        return;
-      }
-
-      const releaseId = `rel-v${manifest.versionCode}-${Date.now()}`;
-      const fileName = `GovCareer-${manifest.versionCode}-${sha256.slice(0, 8)}.apk`;
-      const targetPath = resolveSafeApkPath(fileName);
-      if (!targetPath) {
-        res.status(400).json({ error: 'Invalid target APK filename.' });
-        return;
-      }
-
-      ensureApkDir();
-      const tempPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
-      if (!tempPath.startsWith(APK_STORAGE_DIR + path.sep)) {
-        res.status(400).json({ error: 'Invalid temporary APK path.' });
-        return;
-      }
-      try {
-        fs.writeFileSync(tempPath, buf);
-        fs.renameSync(tempPath, targetPath);
-        const writtenStat = fs.statSync(targetPath);
-        const writtenSha = await computeFileSha256(targetPath);
-        if (writtenStat.size !== buf.byteLength || writtenSha.toLowerCase() !== sha256.toLowerCase()) {
-          fs.unlink(targetPath, () => undefined);
-          res.status(500).json({ error: 'Post-write APK integrity verification failed. Upload aborted.' });
+      await withReleaseMutationLock(async () => {
+        const check = await validateApkAgainstHistory(buf, auth);
+        if (check.historyCheckStatus === 'unavailable') {
+          res.status(check.historyHttpStatus === 403 ? 403 : 503).json({
+            error:
+              check.blockingErrors.find((e) => /history|Firestore/i.test(e)) ||
+              check.blockingErrors[0] ||
+              'Release history unavailable. Upload blocked.',
+            ...buildValidationResponsePayload(check, displayFileName, validatedAt),
+          });
           return;
         }
-      } catch (err) {
-        fs.unlink(tempPath, () => undefined);
-        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to write APK to server storage.' });
-        return;
-      }
+        if (check.blockingErrors.length > 0 || !check.inspection.manifest) {
+          res.status(409).json({
+            error: check.blockingErrors[0] || 'APK failed release validation.',
+            ...buildValidationResponsePayload(check, displayFileName, validatedAt),
+          });
+          return;
+        }
 
-      const release: AndroidAppRelease = {
-        id: releaseId,
-        packageName: manifest.packageName,
-        versionName: manifest.versionName,
-        versionCode: manifest.versionCode,
-        minSupportedVersionCode: authoritativeMinSupported,
-        isMandatory: meta.isMandatory,
-        supportedAndroid: authoritativeAndroidReq,
-        releaseNotes: meta.releaseNotes,
-        sha256,
-        fileSizeBytes: buf.byteLength,
-        fileName,
-        signingVerified: Boolean(signing.certSha256 && !signing.isDebugSigned),
-        signingCertSha256: signing.certSha256 || '',
-        status: 'pending_approval',
-        downloadCount: 0,
-        uploadedBy: auth.email,
-      };
+        // Always trust embedded AndroidManifest.xml and signing certificate over manually typed form inputs
+        const manifest = check.inspection.manifest;
+        const signing = check.inspection.signing;
+        const sha256 = check.inspection.fileSha256;
+        const authoritativeAndroidReq = sdkToAndroidLabel(manifest.minSdkVersion, meta.supportedAndroid);
 
-      try {
-        await commitWrites(projectId, databaseId, auth.token, [
-          {
-            update: {
-              name: docName(projectId, databaseId, `appReleases/${releaseId}`),
-              fields: {
-                id: encVal(release.id),
-                packageName: encVal(release.packageName),
-                versionName: encVal(release.versionName),
-                versionCode: encVal(release.versionCode),
-                minSupportedVersionCode: encVal(release.minSupportedVersionCode),
-                isMandatory: encVal(release.isMandatory),
-                supportedAndroid: encVal(release.supportedAndroid),
-                releaseNotes: encVal(release.releaseNotes),
-                sha256: encVal(release.sha256),
-                fileSizeBytes: encVal(release.fileSizeBytes),
-                fileName: encVal(release.fileName),
-                signingVerified: encVal(release.signingVerified),
-                signingCertSha256: encVal(release.signingCertSha256 || ''),
-                status: encVal('pending_approval'),
-                downloadCount: encVal(0),
-                uploadedBy: encVal(auth.email),
-              },
-            },
-            currentDocument: { exists: false },
-            updateTransforms: [
-              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-            ],
-          },
-        ]);
-        releaseCache.set(releaseId, { ...release, binaryPresent: true });
-        await writeAudit(
-          projectId,
-          databaseId,
-          auth,
-          'APK_UPLOAD',
-          'appReleases',
-          releaseId,
-          `Uploaded verified APK ${manifest.packageName} v${manifest.versionName} (${manifest.versionCode}), cert ${signing.certSha256 ? signing.certSha256.slice(0, 12) : 'none'}…, file SHA-256 ${sha256.slice(0, 12)}…`
+        if (meta.minSupportedVersionCode > manifest.versionCode) {
+          const msg = `minSupportedVersionCode (${meta.minSupportedVersionCode}) cannot exceed embedded APK versionCode (${manifest.versionCode}).`;
+          res.status(400).json({
+            valid: false,
+            error: msg,
+            errors: [msg],
+            errorCodes: ['INVALID_MIN_SUPPORTED_VERSION'],
+            warnings: check.warnings,
+            fileName: displayFileName,
+            validatedAt,
+            fileSha256: sha256,
+            fileSizeBytes: buf.byteLength,
+            manifest,
+            signing,
+            existingHighestVersionCode: check.existingHighestVersionCode,
+            expectedPackageId: EXPECTED_PACKAGE_ID,
+            certPinConfigured: Boolean(EXPECTED_CERT_SHA256 || check.existingVerifiedCertSha256),
+            historyCheckStatus: check.historyCheckStatus,
+          });
+          return;
+        }
+
+        const releaseId = `rel-v${manifest.versionCode}-${Date.now()}`;
+        const fileName = sanitizeApkObjectKey(`GovCareer-${manifest.versionCode}-${sha256.slice(0, 8)}.apk`);
+        if (!fileName) {
+          res.status(400).json({ error: 'Invalid target APK filename.', errorCodes: ['INVALID_TARGET_PATH'] });
+          return;
+        }
+
+        try {
+          const existingObj = await storage.headObject(fileName);
+          if (existingObj.exists) {
+            res.status(409).json({
+              error: `Duplicate APK binary already exists on storage (${fileName}). Upload rejected to preserve existing files.`,
+              errorCodes: ['DUPLICATE_APK_FILE'],
+              fileName: displayFileName,
+              validatedAt,
+            });
+            return;
+          }
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Unable to check APK storage before upload.',
+            errorCodes: ['STORAGE_CHECK_FAILED'],
+          });
+          return;
+        }
+
+        let verifiedWrite: ApkBinaryVerificationResult;
+        try {
+          await storage.putObject(fileName, buf);
+          verifier.clearCache(fileName);
+          verifiedWrite = await verifier.verifyBinary(fileName, sha256, buf.byteLength, { bypassCache: true });
+          if (verifiedWrite.integrityStatus !== 'available' || !verifiedWrite.sha256Verified) {
+            await storage.deleteObject(fileName).catch(() => undefined);
+            verifier.clearCache(fileName);
+            res.status(500).json({
+              error: verifiedWrite.reason || 'Post-write APK integrity verification failed. Upload aborted and temporary object removed.',
+              errorCodes: ['POST_WRITE_VERIFY_FAILED'],
+            });
+            return;
+          }
+        } catch (err) {
+          await storage.deleteObject(fileName).catch(() => undefined);
+          verifier.clearCache(fileName);
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Unable to persist APK binary to storage.',
+            errorCodes: ['STORAGE_WRITE_FAILED'],
+          });
+          return;
+        }
+
+        const signingVerified = Boolean(
+          signing.certSha256 &&
+            !signing.isDebugSigned &&
+            !signing.certExpired &&
+            !signing.certNotYetValid &&
+            !signing.signatureBlockMalformed &&
+            (signing.signingScheme === 'v2' || signing.signingScheme === 'v3')
         );
-        res.status(201).json({
-          ok: true,
-          release: { ...release, binaryPresent: true },
-          warnings: check.warnings,
-          signing: check.inspection.signing,
-        });
-      } catch (err) {
-        fs.unlink(targetPath, () => undefined);
-        res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to save release metadata.' });
-      }
+
+        const release: AndroidAppRelease = {
+          id: releaseId,
+          packageName: manifest.packageName,
+          versionName: manifest.versionName,
+          versionCode: manifest.versionCode,
+          minSupportedVersionCode: Math.min(meta.minSupportedVersionCode, manifest.versionCode),
+          isMandatory: meta.isMandatory,
+          supportedAndroid: authoritativeAndroidReq,
+          releaseNotes: meta.releaseNotes,
+          sha256,
+          fileSizeBytes: buf.byteLength,
+          fileName,
+          signingVerified,
+          signingCertSha256: signing.certSha256 || '',
+          status: 'pending_approval',
+          downloadCount: 0,
+          uploadedBy: auth.email,
+        };
+
+        try {
+          await commitWrites(projectId, databaseId, auth.token, [
+            {
+              update: {
+                name: docName(projectId, databaseId, `appReleases/${releaseId}`),
+                fields: {
+                  id: encVal(release.id),
+                  packageName: encVal(release.packageName),
+                  versionName: encVal(release.versionName),
+                  versionCode: encVal(release.versionCode),
+                  minSupportedVersionCode: encVal(release.minSupportedVersionCode),
+                  isMandatory: encVal(release.isMandatory),
+                  supportedAndroid: encVal(release.supportedAndroid),
+                  releaseNotes: encVal(release.releaseNotes),
+                  sha256: encVal(release.sha256),
+                  fileSizeBytes: encVal(release.fileSizeBytes),
+                  fileName: encVal(release.fileName),
+                  signingVerified: encVal(release.signingVerified),
+                  signingCertSha256: encVal(release.signingCertSha256 || ''),
+                  status: encVal('pending_approval'),
+                  downloadCount: encVal(0),
+                  uploadedBy: encVal(auth.email),
+                },
+              },
+              currentDocument: { exists: false },
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ]);
+          const enrichedRelease = applyVerificationToRelease(release, verifiedWrite);
+          releaseCache.set(releaseId, enrichedRelease);
+          await writeAudit(
+            projectId,
+            databaseId,
+            auth,
+            'APK_UPLOAD',
+            'appReleases',
+            releaseId,
+            `Uploaded verified APK ${manifest.packageName} v${manifest.versionName} (${manifest.versionCode}) to ${verifiedWrite.storageProvider}, cert ${signing.certSha256 ? signing.certSha256.slice(0, 12) : 'none'}…, file SHA-256 ${sha256.slice(0, 12)}…`
+          );
+          res.status(201).json({
+            ok: true,
+            fileName: displayFileName,
+            validatedAt,
+            release: enrichedRelease,
+            storageProvider: verifiedWrite.storageProvider,
+            durableAcrossRestarts: verifiedWrite.durableAcrossRestarts,
+            warnings: check.warnings,
+            signing: check.inspection.signing,
+          });
+        } catch (err) {
+          // Safe orphan cleanup: never leave an uncommitted binary object stranded after Firestore write failure
+          await storage.deleteObject(fileName).catch(() => undefined);
+          verifier.clearCache(fileName);
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Unable to save release metadata.',
+            errorCodes: ['FIRESTORE_COMMIT_FAILED'],
+          });
+        }
+      });
     }
   );
 
@@ -1335,13 +1606,16 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
           updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
         },
       ]);
-      const updated: AndroidAppRelease = {
-        ...release,
-        isMandatory: parsed.data.isMandatory,
-        minSupportedVersionCode: parsed.data.minSupportedVersionCode,
-        releaseNotes: parsed.data.releaseNotes,
-        binaryPresent: inspectApkBinary(release.fileName).present,
-      };
+      const verifyResult = await verifier.verifyBinary(release.fileName, release.sha256, release.fileSizeBytes);
+      const updated = applyVerificationToRelease(
+        {
+          ...release,
+          isMandatory: parsed.data.isMandatory,
+          minSupportedVersionCode: parsed.data.minSupportedVersionCode,
+          releaseNotes: parsed.data.releaseNotes,
+        },
+        verifyResult
+      );
       releaseCache.set(id, updated);
       lastCacheRefreshMs = 0;
       await writeAudit(
@@ -1359,6 +1633,280 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     }
   });
 
+  // Live Super Admin binary integrity audit (bypasses SHA-256 cache; never mutates historical records)
+  // Registered BEFORE /:id/:action so Express never intercepts restore-binary as a generic action.
+  app.post('/api/admin/releases/verify-storage', requireAdmin, async (req, res) => {
+    const auth = getCaller(req);
+    if (!auth.isSuperAdmin) {
+      res.status(403).json({ error: 'Only authorised Super Administrators may run storage integrity verification.' });
+      return;
+    }
+    const checkedAt = new Date().toISOString();
+    const [result, storageHealth] = await Promise.all([
+      fetchAdminReleasesWithDiagnostics(auth, { bypassCache: true }),
+      storage.probeHealth
+        ? storage.probeHealth().catch(() => ({
+            provider: storage.provider,
+            reachable: false,
+            checkedAt,
+            detail: 'Storage health probe failed unexpectedly.',
+          }))
+        : Promise.resolve(null),
+    ]);
+    res.setHeader('Cache-Control', 'no-store');
+    if (result.httpStatus >= 400) {
+      res.status(result.httpStatus).json({
+        error: result.error || 'Unable to verify release storage.',
+        diagnostics: result.diagnostics,
+        ...(storageHealth ? { storageHealth } : {}),
+      });
+      return;
+    }
+
+    const summary = {
+      checkedAt,
+      totalRecords: result.items.length,
+      availableCount: result.items.filter((r) => r.integrityStatus === 'available').length,
+      missingCount: result.items.filter((r) => r.integrityStatus === 'missing').length,
+      integrityFailureCount: result.items.filter((r) => r.integrityStatus === 'integrity_failure').length,
+      errorCount: result.items.filter((r) => r.integrityStatus === 'error').length,
+      storageProvider: result.diagnostics.storageProvider,
+      storageMode: result.diagnostics.storageMode,
+      durableAcrossRestarts: result.diagnostics.durableAcrossRestarts,
+    };
+
+    const results = result.items.map((r) => ({
+      id: r.id,
+      versionName: r.versionName,
+      versionCode: r.versionCode,
+      fileName: r.fileName,
+      status: r.status,
+      integrityStatus: r.integrityStatus || 'missing',
+      sha256Verified: Boolean(r.sha256Verified),
+      expectedSha256: r.sha256,
+      actualSha256: r.actualSha256 ?? null,
+      expectedSizeBytes: r.fileSizeBytes,
+      storedSizeBytes: r.storedFileSizeBytes ?? null,
+      storageProvider: r.storageProvider,
+      checkedAt: r.storageVerifiedAt || checkedAt,
+      reason: r.integrityNote || null,
+    }));
+
+    await writeAudit(
+      projectId,
+      databaseId,
+      auth,
+      'APK_STORAGE_VERIFY',
+      'appReleases',
+      'all',
+      `Verified ${summary.totalRecords} release record(s): ${summary.availableCount} available, ${summary.missingCount} missing, ${summary.integrityFailureCount} integrity failure(s)`
+    );
+
+    res.json({
+      ok: true,
+      summary,
+      results,
+      items: result.items,
+      diagnostics: result.diagnostics,
+      ...(storageHealth ? { storageHealth } : {}),
+    });
+  });
+
+  // Single historical release live verification (Super Admin only; bypasses SHA-256 cache; never mutates historical records)
+  app.post('/api/admin/releases/:id/verify', requireAdmin, async (req, res) => {
+    const auth = getCaller(req);
+    if (!auth.isSuperAdmin) {
+      res.status(403).json({ error: 'Only authorised Super Administrators may verify historical APK releases.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid release ID.' });
+      return;
+    }
+    const existingDoc = await getFirestoreDocRest(projectId, databaseId, auth.token, `appReleases/${id}`);
+    if (!existingDoc) {
+      res.status(404).json({ error: 'Historical release record not found.' });
+      return;
+    }
+    const release = existingDoc as unknown as AndroidAppRelease;
+    const verification = await verifier.verifyBinary(release.fileName, release.sha256, release.fileSizeBytes, {
+      bypassCache: true,
+    });
+    const verifiedRelease = applyVerificationToRelease(release, verification);
+    releaseCache.set(id, verifiedRelease);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      release: verifiedRelease,
+      verification,
+      verificationLabel:
+        verification.integrityStatus === 'available' && verification.sha256Verified
+          ? 'Restored and Verified'
+          : verification.integrityStatus === 'integrity_failure'
+          ? 'Verification Failed'
+          : verification.integrityStatus === 'missing'
+          ? 'Missing Binary'
+          : 'Verification Pending',
+    });
+  });
+
+  // Authorized exact-binary restoration for historical records missing their binary object.
+  // Strictly refuses any file whose SHA-256, byte size, or embedded package/version identity does not match the historical Firestore record.
+  app.post(
+    '/api/admin/releases/:id/restore-binary',
+    requireAdmin,
+    express.raw({
+      type: ['application/octet-stream', 'application/vnd.android.package-archive'],
+      limit: '120mb',
+    }),
+    async (req, res) => {
+      const auth = getCaller(req);
+      if (!auth.isSuperAdmin) {
+        res.status(403).json({ error: 'Only authorised Super Administrators may restore missing APK binaries.' });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+        res.status(400).json({ error: 'Invalid release ID.' });
+        return;
+      }
+      const storageStatus = storage.getStatus();
+      if (process.env.NODE_ENV === 'production' && !storageStatus.durableAcrossRestarts) {
+        res.status(503).json({
+          error: 'Durable APK storage is not configured in production. Configure APK_GITHUB_* or APK_S3_* before restoring historical binaries (ephemeral local disk is blocked).',
+          errorCodes: ['EPHEMERAL_STORAGE_BLOCKED'],
+        });
+        return;
+      }
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const archiveCheck = isValidApkArchive(buf);
+      if (!archiveCheck.valid) {
+        res.status(400).json({
+          error: `Invalid APK file: ${archiveCheck.reason || 'Uploaded binary must be a valid Android APK archive.'}`,
+          errorCodes: ['INVALID_ARCHIVE'],
+        });
+        return;
+      }
+
+      await withReleaseMutationLock(async () => {
+        const existingDoc = await getFirestoreDocRest(projectId, databaseId, auth.token, `appReleases/${id}`);
+        if (!existingDoc) {
+          res.status(404).json({ error: 'Historical release record not found.' });
+          return;
+        }
+        const release = existingDoc as unknown as AndroidAppRelease;
+        const objectKey = sanitizeApkObjectKey(release.fileName);
+        if (!objectKey) {
+          res.status(400).json({ error: 'Historical release has an invalid target APK filename.' });
+          return;
+        }
+        const expectedSha = (release.sha256 || '').trim().toLowerCase();
+        const uploadedSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+
+        if (!expectedSha || uploadedSha !== expectedSha) {
+          res.status(409).json({
+            error: `SHA-256 mismatch: uploaded binary (${uploadedSha.slice(0, 12)}…) does not match historical release ${release.id} (${expectedSha.slice(0, 12)}…). Restoration refused to preserve historical integrity.`,
+            errorCodes: ['RESTORE_SHA256_MISMATCH'],
+            expectedSha256: expectedSha,
+            actualSha256: uploadedSha,
+          });
+          return;
+        }
+        if (release.fileSizeBytes && buf.byteLength !== release.fileSizeBytes) {
+          res.status(409).json({
+            error: `Byte-size mismatch: uploaded binary (${buf.byteLength} bytes) does not match historical release ${release.id} (${release.fileSizeBytes} bytes).`,
+            errorCodes: ['RESTORE_SIZE_MISMATCH'],
+          });
+          return;
+        }
+
+        // Verify embedded AndroidManifest.xml package identity and version match the historical record
+        const inspection = inspectApkBuffer(buf);
+        if (inspection.manifest) {
+          if (release.packageName && inspection.manifest.packageName !== release.packageName) {
+            res.status(409).json({
+              error: `Package identity mismatch: APK embeds "${inspection.manifest.packageName}", historical release ${release.id} recorded "${release.packageName}".`,
+              errorCodes: ['RESTORE_PACKAGE_MISMATCH'],
+            });
+            return;
+          }
+          if (release.versionCode && inspection.manifest.versionCode !== release.versionCode) {
+            res.status(409).json({
+              error: `Version mismatch: APK embeds versionCode ${inspection.manifest.versionCode}, historical release ${release.id} recorded ${release.versionCode}.`,
+              errorCodes: ['RESTORE_VERSION_MISMATCH'],
+            });
+            return;
+          }
+        }
+
+        // Only replace missing or corrupted objects; never overwrite an already verified object unnecessarily
+        const currentCheck = await verifier.verifyBinary(objectKey, expectedSha, release.fileSizeBytes, {
+          bypassCache: true,
+        });
+        if (currentCheck.integrityStatus === 'available' && currentCheck.sha256Verified) {
+          const unchanged = applyVerificationToRelease(release, currentCheck);
+          releaseCache.set(id, unchanged);
+          res.json({
+            ok: true,
+            alreadyPresent: true,
+            verificationLabel: 'Restored and Verified',
+            release: unchanged,
+            verification: currentCheck,
+          });
+          return;
+        }
+
+        try {
+          // If a corrupted/wrong-hash object exists at the same key, remove it before writing the verified binary
+          if (currentCheck.present) {
+            await storage.deleteObject(objectKey).catch(() => undefined);
+          }
+          await storage.putObject(objectKey, buf);
+          verifier.clearCache(objectKey);
+          const postVerify = await verifier.verifyBinary(objectKey, expectedSha, release.fileSizeBytes, {
+            bypassCache: true,
+          });
+          if (postVerify.integrityStatus !== 'available' || !postVerify.sha256Verified) {
+            await storage.deleteObject(objectKey).catch(() => undefined);
+            verifier.clearCache(objectKey);
+            res.status(500).json({
+              error: postVerify.reason || 'Post-restore SHA-256 verification failed.',
+              errorCodes: ['POST_RESTORE_VERIFY_FAILED'],
+            });
+            return;
+          }
+          const restored = applyVerificationToRelease(release, postVerify);
+          releaseCache.set(id, restored);
+          lastCacheRefreshMs = 0;
+
+          await writeAudit(
+            projectId,
+            databaseId,
+            auth,
+            'APK_BINARY_RESTORE',
+            'appReleases',
+            id,
+            `Restored verified APK binary ${objectKey} (SHA-256 ${expectedSha.slice(0, 12)}…) into ${postVerify.storageProvider} without modifying historical metadata`
+          );
+
+          res.json({
+            ok: true,
+            alreadyPresent: false,
+            verificationLabel: 'Restored and Verified',
+            release: restored,
+            verification: postVerify,
+          });
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Unable to restore APK binary to storage.',
+            errorCodes: ['RESTORE_STORAGE_FAILED'],
+          });
+        }
+      });
+    }
+  );
+
   app.post('/api/admin/releases/:id/:action', requireAdmin, async (req, res) => {
     const auth = getCaller(req);
     if (!auth.isSuperAdmin) {
@@ -1372,141 +1920,189 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
       return;
     }
 
-    const existingDoc = await getFirestoreDocRest(projectId, databaseId, auth.token, `appReleases/${id}`);
-    if (!existingDoc) {
-      res.status(404).json({ error: 'Release record not found.' });
-      return;
-    }
-    const release = existingDoc as unknown as AndroidAppRelease;
-    const nowIso = new Date().toISOString();
-    let nextStatus: AndroidAppRelease['status'] = release.status;
-    const patchFields: Record<string, FirestoreValue> = {};
-    const maskPaths = ['status'];
-
-    if (action === 'approve') {
-      nextStatus = 'approved';
-      patchFields.status = encVal('approved');
-      patchFields.approvedBy = encVal(auth.email);
-      maskPaths.push('approvedBy');
-    } else if (action === 'publish') {
-      if (release.status !== 'approved' && release.status !== 'rolled_back') {
-        res.status(400).json({ error: 'Approve the release before publishing.' });
+    await withReleaseMutationLock(async () => {
+      const existingDoc = await getFirestoreDocRest(projectId, databaseId, auth.token, `appReleases/${id}`);
+      if (!existingDoc) {
+        res.status(404).json({ error: 'Release record not found.' });
         return;
       }
-      const apkPath = resolveSafeApkPath(release.fileName);
-      if (!apkPath || !fs.existsSync(apkPath)) {
-        res.status(400).json({ error: 'APK binary missing from server storage. Re-upload before publishing.' });
-        return;
-      }
-      try {
-        const stat = fs.statSync(apkPath);
-        if (!stat.isFile() || stat.size <= 0) {
-          res.status(400).json({ error: 'Stored APK binary is empty or invalid. Re-upload before publishing.' });
-          return;
-        }
-        if (release.fileSizeBytes && stat.size !== release.fileSizeBytes) {
-          res.status(400).json({ error: 'Stored APK file size does not match uploaded release metadata. Re-upload before publishing.' });
-          return;
-        }
-        const diskSha256 = await computeFileSha256(apkPath);
-        if (release.sha256 && diskSha256.toLowerCase() !== release.sha256.toLowerCase()) {
-          res.status(400).json({ error: 'Stored APK SHA-256 checksum mismatch detected. Publishing blocked for security.' });
-          return;
-        }
-      } catch (err) {
-        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to verify stored APK integrity.' });
-        return;
-      }
-      nextStatus = 'published';
-      patchFields.status = encVal('published');
-      patchFields.publishedBy = encVal(auth.email);
-      patchFields.publishedAt = encVal(nowIso);
-      maskPaths.push('publishedBy', 'publishedAt');
-    } else if (action === 'rollback') {
-      nextStatus = 'rolled_back';
-      patchFields.status = encVal('rolled_back');
-    }
+      const release = existingDoc as unknown as AndroidAppRelease;
+      const nowIso = new Date().toISOString();
+      let nextStatus: AndroidAppRelease['status'] = release.status;
+      const patchFields: Record<string, FirestoreValue> = {};
+      const maskPaths = ['status'];
 
-    const writes: Array<Record<string, unknown>> = [
-      {
-        update: {
-          name: docName(projectId, databaseId, `appReleases/${id}`),
-          fields: patchFields,
-        },
-        updateMask: { fieldPaths: maskPaths },
-        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-      },
-    ];
-
-    let allReleasesForPublish: Record<string, unknown>[] = [];
-    if (action === 'publish') {
-      const histResult = await fetchAdminReleasesWithDiagnostics(auth);
-      allReleasesForPublish = histResult.items as unknown as Record<string, unknown>[];
-      const higherPublished = histResult.items
-        .filter((other) => other.id && other.id !== id && other.status === 'published' && (other.versionCode || 0) > (release.versionCode || 0))
-        .sort((a, b) => (b.versionCode || 0) - (a.versionCode || 0))[0];
-      if (higherPublished && !(req.body?.confirmDowngrade === true && req.query.allowRollback === '1')) {
-        res.status(409).json({
-          error: `Blocked downgrade: versionCode ${release.versionCode} (v${release.versionName}) is lower than currently published versionCode ${higherPublished.versionCode} (v${higherPublished.versionName}).`,
+      const verifyStoredBinaryIntegrity = async (): Promise<{ ok: true } | { ok: false; status: number; error: string }> => {
+        const verified = await verifier.verifyBinary(release.fileName, release.sha256, release.fileSizeBytes, {
+          bypassCache: true,
         });
-        return;
-      }
-      for (const r of allReleasesForPublish) {
-        const other = r as unknown as AndroidAppRelease;
-        if (other.id && other.id !== id && other.status === 'published') {
-          writes.push({
-            update: {
-              name: docName(projectId, databaseId, `appReleases/${other.id}`),
-              fields: { status: encVal('archived') },
-            },
-            updateMask: { fieldPaths: ['status'] },
-            updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
-          });
-          releaseCache.set(other.id, { ...other, status: 'archived' });
+        if (verified.integrityStatus === 'missing') {
+          return { ok: false, status: 400, error: 'APK binary missing from server storage. Restore or re-upload before proceeding.' };
         }
-      }
-    }
-
-    try {
-      await commitWrites(projectId, databaseId, auth.token, writes);
-      const updated: AndroidAppRelease = {
-        ...release,
-        status: nextStatus,
-        ...(action === 'approve' ? { approvedBy: auth.email } : {}),
-        ...(action === 'publish' ? { publishedBy: auth.email, publishedAt: nowIso } : {}),
+        if (verified.integrityStatus === 'integrity_failure') {
+          return { ok: false, status: 400, error: verified.reason || 'Stored APK SHA-256 or byte-size mismatch detected. Action blocked for security.' };
+        }
+        if (verified.integrityStatus === 'error') {
+          return { ok: false, status: 500, error: verified.reason || 'Unable to verify stored APK integrity.' };
+        }
+        return { ok: true };
       };
-      releaseCache.set(id, updated);
-      lastCacheRefreshMs = 0;
 
-      // Best-effort deduplicated FCM HTTP v1 push notification on publish
-      let fcmDispatch: Awaited<ReturnType<typeof dispatchFcmTopicMessage>> | null = null;
+      if (action === 'approve') {
+        if (release.status !== 'pending_approval') {
+          res.status(400).json({ error: `Cannot approve a release with status "${release.status}". Only pending_approval releases can be approved.` });
+          return;
+        }
+        if (release.signingVerified !== true) {
+          res.status(400).json({ error: 'Cannot approve an unverified or debug-signed APK release.' });
+          return;
+        }
+        if (EXPECTED_PACKAGE_ID && release.packageName !== EXPECTED_PACKAGE_ID) {
+          res.status(400).json({ error: `Cannot approve incompatible package ID "${release.packageName}". Expected "${EXPECTED_PACKAGE_ID}".` });
+          return;
+        }
+        const integrity = await verifyStoredBinaryIntegrity();
+        if (!integrity.ok) {
+          res.status(integrity.status).json({ error: integrity.error });
+          return;
+        }
+        nextStatus = 'approved';
+        patchFields.status = encVal('approved');
+        patchFields.approvedBy = encVal(auth.email);
+        maskPaths.push('approvedBy');
+      } else if (action === 'publish') {
+        if (release.status !== 'approved' && release.status !== 'rolled_back') {
+          res.status(400).json({ error: 'Approve the release before publishing.' });
+          return;
+        }
+        if (release.signingVerified !== true) {
+          res.status(400).json({ error: 'Cannot publish an unverified or debug-signed APK release.' });
+          return;
+        }
+        if (EXPECTED_PACKAGE_ID && release.packageName !== EXPECTED_PACKAGE_ID) {
+          res.status(400).json({ error: `Cannot publish incompatible package ID "${release.packageName}". Expected "${EXPECTED_PACKAGE_ID}".` });
+          return;
+        }
+        const integrity = await verifyStoredBinaryIntegrity();
+        if (!integrity.ok) {
+          res.status(integrity.status).json({ error: integrity.error });
+          return;
+        }
+        nextStatus = 'published';
+        patchFields.status = encVal('published');
+        patchFields.publishedBy = encVal(auth.email);
+        patchFields.publishedAt = encVal(nowIso);
+        maskPaths.push('publishedBy', 'publishedAt');
+      } else if (action === 'rollback') {
+        if (release.status !== 'published') {
+          res.status(400).json({ error: 'Only a currently published release can be rolled back.' });
+          return;
+        }
+        nextStatus = 'rolled_back';
+        patchFields.status = encVal('rolled_back');
+      }
+
+      const writes: Array<Record<string, unknown>> = [
+        {
+          update: {
+            name: docName(projectId, databaseId, `appReleases/${id}`),
+            fields: patchFields,
+          },
+          updateMask: { fieldPaths: maskPaths },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        },
+      ];
+
+      const releasesToArchive: AndroidAppRelease[] = [];
       if (action === 'publish') {
-        const fcmStatus = getFcmStatus();
-        if (fcmStatus.enabled && fcmStatus.configured) {
-          fcmDispatch = await dispatchFcmTopicMessage({
-            title: `GovCareer v${release.versionName} Available`,
-            body: (release.releaseNotes || 'A new verified GovCareer Android update is ready.').slice(0, 180),
-            category: 'app_update',
-            deepLink: 'govcareer://update',
-            targetTopic: 'app_update',
-            dedupeKey: `app_update_v${release.versionCode}_${(release.sha256 || id).slice(0, 8)}`,
-          }).catch(() => null);
+        const histResult = await fetchAdminReleasesWithDiagnostics(auth);
+        const histAccess = histResult.diagnostics.collectionAccess;
+        if (
+          histResult.httpStatus >= 400 ||
+          histAccess === 'http_403' ||
+          histAccess === 'error' ||
+          histAccess === 'fallback_published_only'
+        ) {
+          const denied =
+            histAccess === 'http_403' ||
+            histAccess === 'fallback_published_only' ||
+            histResult.diagnostics.databaseConnection === 'permission_denied';
+          res.status(denied ? 403 : 503).json({
+            error:
+              histResult.error ||
+              histResult.diagnostics.note ||
+              'Unable to verify full release history in Firestore before publishing. Try again shortly.',
+          });
+          return;
+        }
+        const higherPublished = histResult.items
+          .filter((other) => other.id && other.id !== id && other.status === 'published' && (other.versionCode || 0) > (release.versionCode || 0))
+          .sort((a, b) => (b.versionCode || 0) - (a.versionCode || 0))[0];
+        if (higherPublished && !(req.body?.confirmDowngrade === true && req.query.allowRollback === '1')) {
+          res.status(409).json({
+            error: `Blocked downgrade: versionCode ${release.versionCode} (v${release.versionName}) is lower than currently published versionCode ${higherPublished.versionCode} (v${higherPublished.versionName}).`,
+          });
+          return;
+        }
+        for (const other of histResult.items) {
+          if (other.id && other.id !== id && other.status === 'published') {
+            writes.push({
+              update: {
+                name: docName(projectId, databaseId, `appReleases/${other.id}`),
+                fields: { status: encVal('archived') },
+              },
+              updateMask: { fieldPaths: ['status'] },
+              updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            });
+            releasesToArchive.push(other);
+          }
         }
       }
 
-      await writeAudit(
-        projectId,
-        databaseId,
-        auth,
-        `APK_${action.toUpperCase()}`,
-        'appReleases',
-        id,
-        `${action} APK v${release.versionName} (${release.versionCode})${fcmDispatch?.sent ? ' · FCM app_update push sent' : ''}`
-      );
-      res.json({ ok: true, release: updated, fcmDispatch });
-    } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to update release.' });
-    }
+      try {
+        await commitWrites(projectId, databaseId, auth.token, writes);
+        for (const archived of releasesToArchive) {
+          releaseCache.set(archived.id, { ...archived, status: 'archived' });
+        }
+        const updated: AndroidAppRelease = {
+          ...release,
+          status: nextStatus,
+          ...(action === 'approve' ? { approvedBy: auth.email } : {}),
+          ...(action === 'publish' ? { publishedBy: auth.email, publishedAt: nowIso } : {}),
+        };
+        releaseCache.set(id, updated);
+        lastCacheRefreshMs = 0;
+
+        // Best-effort deduplicated FCM HTTP v1 push notification on publish
+        let fcmDispatch: Awaited<ReturnType<typeof dispatchFcmTopicMessage>> | null = null;
+        if (action === 'publish') {
+          const fcmStatus = getFcmStatus();
+          if (fcmStatus.enabled && fcmStatus.configured) {
+            fcmDispatch = await dispatchFcmTopicMessage({
+              title: `GovCareer v${release.versionName} Available`,
+              body: (release.releaseNotes || 'A new verified GovCareer Android update is ready.').slice(0, 180),
+              category: 'app_update',
+              deepLink: 'govcareer://update',
+              targetTopic: 'app_update',
+              dedupeKey: `app_update_v${release.versionCode}_${(release.sha256 || id).slice(0, 8)}`,
+            }).catch(() => null);
+          }
+        }
+
+        await writeAudit(
+          projectId,
+          databaseId,
+          auth,
+          `APK_${action.toUpperCase()}`,
+          'appReleases',
+          id,
+          `${action} APK v${release.versionName} (${release.versionCode})${fcmDispatch?.sent ? ' · FCM app_update push sent' : ''}`
+        );
+        res.json({ ok: true, release: updated, fcmDispatch });
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to update release.' });
+      }
+    });
   });
 
   // =========================================================================
@@ -1615,6 +2211,11 @@ export function registerPlatformRoutes(app: express.Express, opts: PlatformApiOp
     const verified = await verifyUserToken(token);
     if (!verified || !verified.emailVerified) {
       res.status(401).json({ error: 'Verified authentication token required.' });
+      return;
+    }
+    const userDoc = await getFirestoreDocRest(projectId, databaseId, token, `users/${verified.uid}`).catch(() => null);
+    if (userDoc && userDoc.accountStatus === 'suspended') {
+      res.status(403).json({ error: 'This account is suspended and cannot register devices.' });
       return;
     }
     const parsed = DeviceRegSchema.safeParse(req.body);

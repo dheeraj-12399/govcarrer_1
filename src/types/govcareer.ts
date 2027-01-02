@@ -689,6 +689,16 @@ export interface AdminUserDetail {
   securityEvents: SecurityEvent[];
 }
 
+export type ApkIntegrityStatus = 'available' | 'missing' | 'integrity_failure' | 'error';
+
+export type ApkStorageProvider =
+  | 's3_compatible'
+  | 'github_releases'
+  | 'persistent_env_dir'
+  | 'local_default'
+  | 'gcs_bucket'
+  | 'custom';
+
 export interface AndroidAppRelease {
   id: string;
   packageName: string;
@@ -710,6 +720,14 @@ export interface AndroidAppRelease {
   publishedBy?: string;
   publishedAt?: string;
   binaryPresent?: boolean;
+  integrityStatus?: ApkIntegrityStatus;
+  sha256Verified?: boolean;
+  storageProvider?: ApkStorageProvider;
+  durableAcrossRestarts?: boolean;
+  storageVerifiedAt?: string;
+  actualSha256?: string | null;
+  storedFileSizeBytes?: number | null;
+  integrityNote?: string;
   createdAt?: Timestamp | Date | string;
   updatedAt?: Timestamp | Date | string;
 }
@@ -721,6 +739,9 @@ export interface ReleaseMissingBinaryItem {
   fileName: string;
   sha256: string;
   status: AndroidAppRelease['status'];
+  integrityStatus?: ApkIntegrityStatus;
+  actualSha256?: string | null;
+  reason?: string;
 }
 
 export interface ReleaseDiagnostics {
@@ -728,10 +749,25 @@ export interface ReleaseDiagnostics {
   adminAuthorizationStatus: 'super_admin' | 'operational_admin' | 'denied';
   databaseConnection: 'connected' | 'permission_denied' | 'error';
   collectionAccess: 'ok' | 'http_403' | 'fallback_published_only' | 'fallback_filtered_status' | 'error';
-  storageStatus: 'gcs_configured' | 'persistent_dir_ready' | 'missing_objects' | 'local_ephemeral_only';
-  storageMode: 'gcs_bucket' | 'persistent_env_dir' | 'local_default';
+  storageStatus:
+    | 'durable_storage_ready'
+    | 'gcs_configured'
+    | 'persistent_dir_ready'
+    | 'missing_objects'
+    | 'integrity_failure'
+    | 'local_ephemeral_only';
+  storageMode:
+    | 's3_compatible'
+    | 'github_releases'
+    | 'gcs_bucket'
+    | 'persistent_env_dir'
+    | 'local_default';
+  storageProvider?: ApkStorageProvider;
+  durableAcrossRestarts?: boolean;
   storageDirectoryConfigured: boolean;
   gcsBucketConfigured: boolean;
+  storageNote?: string;
+  integrityFailureCount?: number;
   lastSuccessfulRefresh: string | null;
   totalRecoveredRecords: number;
   duplicatePublishedCount: number;

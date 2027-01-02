@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   Loader2,
   RefreshCw,
@@ -17,6 +19,7 @@ interface PublicReleaseData {
   supportedAndroid?: string;
   releaseNotes?: string;
   fileSizeBytes: number;
+  sha256?: string;
   publishedAt: string | null;
   downloadUrl: string;
 }
@@ -70,6 +73,17 @@ export const AppDownloadPage: React.FC<AppDownloadPageProps> = () => {
   const [data, setData] = useState<AppVersionResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [copiedSha, setCopiedSha] = useState(false);
+
+  const handleCopySha = async (sha: string) => {
+    try {
+      await navigator.clipboard.writeText(sha);
+      setCopiedSha(true);
+      window.setTimeout(() => setCopiedSha(false), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   const loadVersion = async (forceRefresh = false) => {
     setLoading(true);
@@ -224,12 +238,33 @@ export const AppDownloadPage: React.FC<AppDownloadPageProps> = () => {
                         {formatAndroidRequirement(release.supportedAndroid)}
                       </dd>
                     </div>
-                    <div className="flex items-center justify-between py-3 last:pb-0">
+                    <div className="flex items-center justify-between py-3">
                       <dt className="text-[#77718B]">Release date</dt>
                       <dd className="font-semibold text-[#211B35]">
                         {formatReleaseDate(release.publishedAt)}
                       </dd>
                     </div>
+                    {isDownloadable && release.sha256 && (
+                      <div className="flex items-center justify-between gap-3 py-3 last:pb-0">
+                        <dt className="text-[#77718B] shrink-0">SHA-256</dt>
+                        <dd className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="font-mono-num text-xs font-semibold text-[#211B35] truncate"
+                            title={release.sha256}
+                          >
+                            {release.sha256.slice(0, 12)}…{release.sha256.slice(-6)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySha(release.sha256!)}
+                            aria-label="Copy SHA-256 checksum"
+                            className="p-1 rounded-lg text-[#7050D8] hover:bg-[#F3EEFF] cursor-pointer shrink-0"
+                          >
+                            {copiedSha ? <Check className="w-3.5 h-3.5 text-[#15803D]" /> : <Copy className="w-3.5 h-3.5" />}
+                          </button>
+                        </dd>
+                      </div>
+                    )}
                   </dl>
                 ) : (
                   <p className="text-sm text-[#5E5873] leading-relaxed">
